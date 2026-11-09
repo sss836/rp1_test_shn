@@ -70,8 +70,10 @@ function ResultDetail({ id, onClose }: { id: string; onClose: () => void }) {
   const [reason, setReason] = useState(""), [busy, setBusy] = useState(false), [notice, setNotice] = useState(""), [failure, setFailure] = useState("");
   const receipt = useRef({ signature: "", key: "" });
   const item = query.data;
+  const canReview = !query.isError && !query.isFetching && item?.status === "PENDING" && item.can_review === true && ["SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"].includes(session?.user.role ?? "");
+  const canApprove = canReview && item?.source_kind === "real" && item.can_approve !== false;
   async function review(decision: "APPROVE" | "REJECT") {
-    if (!item || busy || query.isError || query.isFetching || !reason.trim() || item.can_review !== true) return;
+    if (!item || busy || !canReview || !reason.trim() || (decision === "APPROVE" && !canApprove)) return;
     const signature = JSON.stringify([id, item.revision, decision, reason.trim()]);
     if (receipt.current.signature !== signature) receipt.current = { signature, key: requestId() };
     setBusy(true); setNotice(""); setFailure("");
@@ -84,7 +86,6 @@ function ResultDetail({ id, onClose }: { id: string; onClose: () => void }) {
     } catch (error) { setFailure(error instanceof Error ? error.message : "审核失败"); await query.refetch(); }
     finally { setBusy(false); }
   }
-  const canReview = !query.isError && !query.isFetching && item?.status === "PENDING" && item.can_review === true && ["SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"].includes(session?.user.role ?? "");
   return <section className="robot-result-detail" aria-label="整机结果详情">
     <header><h3>整机工厂结果详情</h3><button type="button" aria-label="关闭整机结果详情" disabled={busy} onClick={onClose}><X aria-hidden="true" /></button></header>
     {query.isPending ? <LoadingState label="正在读取整机结果详情" /> : !item ? <ErrorState error={query.error} retry={() => void query.refetch()} /> : <>
@@ -97,7 +98,7 @@ function ResultDetail({ id, onClose }: { id: string; onClose: () => void }) {
       {item.trace_manifest && <p>清单提交人：{item.trace_manifest.submitted_by} · {formatDate(item.trace_manifest.created_at)} · SHA256 {item.trace_manifest.sha256} <a href={robotFactoryApi.traceHref(item.id)}>下载追溯清单</a></p>}
       <div className="robot-result-table-scroll"><table className="robot-result-values"><thead><tr>{item.columns.map((column, i) => <th key={`${i}:${column}`} scope="col">{column}</th>)}</tr></thead><tbody>{item.rows.map((row, i) => <tr key={`${row.record_id}:${row.version}:${i}`}>{row.values.map((value, j) => <td key={j}>{value || "—"}</td>)}</tr>)}</tbody></table></div>
       <details className="robot-result-evidence"><summary>原文件与校验信息</summary><p>{item.filename} · {item.size_bytes} 字节</p><code>SHA256 {item.sha256}</code><a href={robotFactoryApi.fileHref(item.id)}>下载原始结果 CSV</a><h4>各记录的内容版本</h4><p>按记录编号追踪内容版本，与审核状态版本分别保留；原始 17 列不作改写。</p><dl>{item.rows.map((row, i) => <div key={`${row.record_id}:${i}`}><dt>{row.record_id}</dt><dd>内容版本 {row.version}</dd></div>)}</dl></details>
-      {canReview && <div className="robot-result-review"><label>审核意见<textarea value={reason} maxLength={300} disabled={busy} onChange={event => setReason(event.target.value)} /></label><div><button type="button" disabled={busy || !reason.trim() || item.source_kind === "simulated"} onClick={() => void review("APPROVE")}>批准整机工厂汇总</button><button type="button" disabled={busy || !reason.trim()} onClick={() => void review("REJECT")}>驳回整机工厂汇总</button></div>{item.source_kind === "simulated" && <p>模拟测试不能批准为正式工厂记录。</p>}</div>}
+      {canReview && <div className="robot-result-review"><label>审核意见<textarea value={reason} maxLength={300} disabled={busy} onChange={event => setReason(event.target.value)} /></label><div><button type="button" disabled={busy || !reason.trim() || !canApprove} onClick={() => void review("APPROVE")}>批准整机工厂汇总</button><button type="button" disabled={busy || !reason.trim()} onClick={() => void review("REJECT")}>驳回整机工厂汇总</button></div>{item.source_kind === "simulated" && <p>模拟测试不能批准为正式工厂记录。</p>}</div>}
       {item.status === "PENDING" && !canReview && !query.isError && !query.isFetching && <p>当前账号没有本记录的审核权限。</p>}
       {notice && <p role="status">{notice}</p>}{failure && <p role="alert" className="robot-result-error">{failure}</p>}
       <h4>审批记录</h4>{item.review_history.length ? item.review_history.map((entry, i) => <article className="robot-result-history" key={i}><strong>{entry.decision === "APPROVE" || entry.decision === "APPROVED" ? "批准" : "驳回"}</strong><span>{entry.reviewer_name || "审核人已留档"} · {formatDate(entry.reviewed_at || entry.created_at)}</span><p>{entry.reason}</p></article>) : <p>尚无审核结果。</p>}

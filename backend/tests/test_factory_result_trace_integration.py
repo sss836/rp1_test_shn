@@ -36,6 +36,10 @@ def test_trace_identity_immutability_receipt_permissions_and_quality_gate(enviro
         assert sent.json()["data"]["trace_sha256"]==sha
         assert owner.post(path,content=raw,headers={"Content-Type":"application/json"}).status_code==200
         assert owner.post(path,content=raw+b" ",headers={"Content-Type":"application/json"}).status_code==409
+        detail_path = f"/api/v1/factory/robot-result-archives/{archive}"
+        for reader, can_approve in ((owner, False), (admin, True)):
+            detail = reader.get(detail_path).json()["data"]
+            assert detail["can_review"] is True and detail["can_approve"] is can_approve
         assert do_review(owner,archive).status_code==403
         assert do_review(admin,archive).status_code==200
         assert viewer.get(path).content==raw
@@ -75,14 +79,64 @@ def test_trace_requires_create_declaration_and_cannot_downgrade_after_rejection(
 
         declared = upload(owner, source, body, trace_sha256=digest).json()["data"]["id"]
         assert declared != legacy
+        pending = admin.get(prefix + declared).json()["data"]
+        assert pending["can_review"] is True and pending["can_approve"] is False
         assert do_review(admin, declared).status_code == 409
         attached = owner.post(prefix + declared + "/trace", content=raw, headers={"Content-Type": "application/json"})
         assert attached.status_code == 200
         assert do_review(owner, declared).status_code == 403
-        assert do_review(admin, declared, decision="REJECT").status_code == 200
+        rejected = do_review(owner, declared, decision="REJECT")
+        assert rejected.status_code == 200
+        reviewed = rejected.json()["data"]
+        assert reviewed["can_review"] is False and reviewed["can_approve"] is False
         downgrade = upload(owner, source, body)
         assert downgrade.status_code == 409
         assert downgrade.json()["error"]["code"] == "factory_trace_required"
+
+
+def test_simulated_pending_result_can_be_rejected_but_not_approved(environment):
+    _, users = environment
+    source = "PC-" + uuid4().hex[:12]
+    row = result_row(**{"上位机编号": source, "备注": "数据来源：simulated（模拟数据，不代表实机验收）"})
+    with signed_in(users["admin"]) as admin:
+        archive = upload(admin, source, result_csv(row), kind="simulated").json()["data"]["id"]
+        detail = admin.get(f"/api/v1/factory/robot-result-archives/{archive}").json()["data"]
+        assert detail["can_review"] is True and detail["can_approve"] is False
+        assert do_review(admin, archive).status_code == 422
+        assert do_review(admin, archive, decision="REJECT").status_code == 200
+
+
+def test_stable_effective_record_cannot_change_source_kind(environment):
+    engine, users = environment
+    source = "PC-" + uuid4().hex[:12]
+    marker = "数据来源：simulated（模拟数据，不代表实机验收）"
+    simulated = result_row(**{"上位机编号": source, "备注": marker})
+    placeholder = result_row(**{"上位机编号": source, "是否通过": "未测试", "实际结果": ""})
+    original = result_csv(simulated, placeholder)
+    with signed_in(users["first"]) as owner:
+        first = upload(owner, source, original, kind="simulated")
+        assert first.status_code == 201
+        first_id = first.json()["data"]["id"]
+        # An intervening untested version cannot erase a previously effective conclusion.
+        intermediate = simulated.copy()
+        intermediate[15] = "未测试"
+        assert upload(owner, source, result_csv(intermediate, placeholder), kind="simulated").status_code == 201
+        relabelled = simulated.copy()
+        relabelled[16] = ""
+        blocked = upload(owner, source, result_csv(relabelled, placeholder))
+        assert blocked.status_code == 409
+        assert blocked.json()["error"]["code"] == "factory_result_content_conflict"
+        with engine.connect() as db:
+            kinds = db.execute(text("SELECT source_kind FROM integration.robot_result_archive WHERE source_id=:source"),
+                               {"source": source}).scalars().all()
+        assert kinds == ["simulated", "simulated"]
+        assert owner.get(f"/api/v1/factory/robot-result-archives/{first_id}/file").content == original
+
+        # A real retest uses a fresh identity and can still include an unchanged template row.
+        retest = result_row(**{"上位机编号": source})
+        accepted = upload(owner, source, result_csv(retest, placeholder))
+        assert accepted.status_code == 201
+        assert do_review(owner, accepted.json()["data"]["id"]).status_code == 200
 
 
 def test_legacy_create_idempotency_digest_and_receipt_survive_trace_upgrade(environment):

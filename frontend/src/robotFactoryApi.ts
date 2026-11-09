@@ -17,7 +17,7 @@ export type RobotResultArchive = {
   id: string; source_id: string; robot_id: string; serial_number: string; model: string;
   filename: string; size_bytes: number; sha256: string; status: RobotResultStatus;
   revision: number; source_kind: "real" | "simulated"; verified: boolean; completed: boolean;
-  reason: string; owner_name: string; created_at: string; can_review?: boolean;
+  reason: string; owner_name: string; created_at: string; can_review?: boolean; can_approve?: boolean;
   formal_statistics_eligible: boolean;
   trace_sha256?: string | null; has_trace_manifest?: boolean; requires_quality_review?: boolean;
 };

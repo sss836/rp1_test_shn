@@ -12,13 +12,19 @@ DETAIL = """SELECT a.public_id AS id,a.id AS cursor,a.source_id,a.robot_id,a.sou
  a.reason,a.status,a.revision,a.columns,a.row_count,a.created_at,a.trace_sha256,
  previous.public_id AS previous_archive_id,
  integration.robot_result_actor_name(a.id,a.owner_id) AS owner_name,
- (iam.can_review_factory() AND a.status='PENDING' AND (a.trace_sha256 IS NULL OR EXISTS(SELECT 1 FROM integration.robot_result_trace ready WHERE ready.archive_id=a.id)) AND (NOT integration.robot_result_requires_quality(a.id) OR iam.current_user_role() IN ('SYSTEM_ADMIN','FACTORY_REVIEWER'))) AS can_review,
- integration.robot_result_requires_quality(a.id) AS requires_quality_review,
+ (iam.can_review_factory() AND a.status='PENDING') AS can_review,
+ (iam.can_review_factory() AND a.status='PENDING' AND a.source_kind='real'
+  AND (a.trace_sha256 IS NULL OR EXISTS(SELECT 1 FROM integration.robot_result_trace ready
+       WHERE ready.archive_id=a.id AND ready.sha256=a.trace_sha256))
+  AND (NOT quality.requires_quality_review OR iam.current_user_role() IN ('SYSTEM_ADMIN','FACTORY_REVIEWER'))) AS can_approve,
+ quality.requires_quality_review,
  EXISTS(SELECT 1 FROM integration.robot_result_trace t WHERE t.archive_id=a.id) AS has_trace_manifest,
  false AS formal_statistics_eligible,'FACTORY' AS data_domain,
  (SELECT count(*) FROM integration.robot_result_row r WHERE r.archive_id=a.id AND r.suite='SYS' AND r.level='项目') AS project_count
  FROM integration.robot_result_archive a
- LEFT JOIN integration.robot_result_archive previous ON previous.id=a.previous_archive_id"""
+ LEFT JOIN integration.robot_result_archive previous ON previous.id=a.previous_archive_id
+ -- Keep one quality calculation for both the approval flag and the displayed requirement.
+ CROSS JOIN LATERAL (SELECT integration.robot_result_requires_quality(a.id) AS requires_quality_review OFFSET 0) quality"""
 
 
 class FactoryRobotRepository:

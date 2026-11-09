@@ -181,6 +181,13 @@ BEGIN
    IF FOUND AND (oldrow.serial_number<>archive.serial_number OR oldrow.model<>archive.model OR oldrow.suite<>cells->>4
     OR oldrow.level<>cells->>6 OR oldrow.case_code<>cells->>7 OR oldrow.original_check_id<>cells->>8) THEN
     RAISE EXCEPTION '同一记录编号不可改绑SN、机型、体系、项目或子项身份' USING ERRCODE='P0001'; END IF;
+   -- Unmeasured template rows can appear in either export. A recorded outcome
+   -- fixes its source kind across versions, even when the original CSV changes.
+   IF EXISTS(SELECT 1 FROM integration.robot_result_row prior
+    JOIN integration.robot_result_archive prior_archive ON prior_archive.id=prior.archive_id
+    WHERE prior.source_id=source AND prior.record_id=item->>'record_id'
+      AND prior.verdict NOT IN ('未测试','不适用') AND prior_archive.source_kind<>archive.source_kind) THEN
+    RAISE EXCEPTION '已有测试结论的记录编号不可改绑实测或模拟来源' USING ERRCODE='PT005'; END IF;
    number:=coalesce(oldrow.version,0)+1;
    INSERT INTO integration.robot_result_row(archive_id,source_id,record_id,version,serial_number,model,suite,level,case_code,original_check_id,test_name,verdict,cell_values,row_sha256)
    VALUES(archive.id,source,item->>'record_id',number,archive.serial_number,archive.model,cells->>4,cells->>6,cells->>7,cells->>8,cells->>9,cells->>15,cells,

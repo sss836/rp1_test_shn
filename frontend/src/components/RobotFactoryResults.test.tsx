@@ -176,12 +176,21 @@ it("labels a failed cached detail as history, suspends review and recovers only 
   expect(robotFactoryApi.review).not.toHaveBeenCalled();
 });
 
-it("labels missing provenance and blocks pending declared trace without adding test steps", async () => {
-  vi.mocked(robotFactoryApi.detail).mockResolvedValue(record({ trace_sha256: "b".repeat(64), has_trace_manifest: false, can_review: false }));
+it.each([
+  [{ trace_sha256: "b".repeat(64), has_trace_manifest: false }, /追溯清单待续传/],
+  [{ has_trace_manifest: true, requires_quality_review: true }, /批准需质量审核员或管理员处理/],
+] as const)("keeps authorized rejection when approval is gated: %j", async (fields, message) => {
+  vi.mocked(robotFactoryApi.detail).mockResolvedValue(record({ ...fields, can_review: true, can_approve: false }));
+  vi.mocked(robotFactoryApi.review).mockResolvedValue(record({ status: "REJECTED", revision: 2, can_review: false, can_approve: false }));
   mount("result-a");
-  await screen.findByText(/追溯清单待续传/);
-  expect(screen.queryByRole("button", { name: "批准整机工厂汇总" })).toBeNull();
+  await screen.findByText(message);
+  fireEvent.change(screen.getByLabelText("审核意见"), { target: { value: "请核对原始证据" } });
+  const approve = screen.getByRole("button", { name: "批准整机工厂汇总" }) as HTMLButtonElement;
+  expect(approve.disabled).toBe(true);
+  fireEvent.click(approve);
   expect(robotFactoryApi.review).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "驳回整机工厂汇总" }));
+  await waitFor(() => expect(robotFactoryApi.review).toHaveBeenCalledWith("result-a", 1, "REJECT", "请核对原始证据", expect.any(String)));
 });
 
 it("shows authenticated trace submitter and download without equating local OS identity to approval", async () => {

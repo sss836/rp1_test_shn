@@ -76,8 +76,11 @@ async def upload(request: Request, payload: Annotated[FactoryRobotUpload, Query(
         try:
             archive = FactoryRobotRepository(session).create(metadata, idempotency_key)
         except DBAPIError as exc:
-            if getattr(exc.orig, "sqlstate", "") == "PT003":
+            state = getattr(exc.orig, "sqlstate", "")
+            if state == "PT003":
                 raise ApiError(409, "factory_trace_required", "已有追溯证据的CSV不能省略清单，请保留原件并重新选择完整证据。") from exc
+            if state == "PT005":
+                raise ApiError(409, "factory_result_content_conflict", "已有测试结论的记录不能改绑实测或模拟来源。实际复测请提交新的记录。") from exc
             raise
         storage().put(archive["id"], raw, payload.sha256)
         # Keep upload receipts bounded. Detail rows are retrieved separately.
