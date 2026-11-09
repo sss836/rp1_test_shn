@@ -10,7 +10,12 @@ from app.core.db import DbSession
 from app.core.errors import ApiError
 from app.repositories.whole_machine_presence import WholeMachinePresenceRepository
 from app.schemas.common import DataEnvelope
-from app.schemas.whole_machine_presence import WholeMachineHeartbeat, WholeMachinePresenceReceipt, WholeMachineRobotList
+from app.schemas.whole_machine_presence import (
+    WholeMachineHeartbeat,
+    WholeMachinePresenceReceipt,
+    WholeMachineRobotList,
+    WholeMachineRobotOverviewList,
+)
 
 
 router = APIRouter(prefix="/api/v1/whole-machine", tags=["whole-machine-research-monitoring"])
@@ -35,7 +40,11 @@ def heartbeat(installation_id: UUID, payload: WholeMachineHeartbeat, actor: HmiO
 
 @router.get("/robots")
 def robots(actor: RequestActorDep, session: DbSession,
-           limit: Annotated[int, Query(ge=1, le=200)] = 100) -> DataEnvelope[WholeMachineRobotList]:
+           limit: Annotated[int, Query(ge=1, le=200)] = 100,
+           include_registered: bool = False) -> DataEnvelope[WholeMachineRobotList] | DataEnvelope[WholeMachineRobotOverviewList]:
     if actor.principal_kind != "HUMAN" or actor.session_public_id is None or actor.role not in {"SYSTEM_ADMIN", "TEST_EXECUTOR", "VIEWER"}:
         raise ApiError(403, "forbidden", "整机研发监控需要有效登录会话。")
-    return DataEnvelope(data=WholeMachinePresenceRepository(session).list_robots(limit))
+    repository = WholeMachinePresenceRepository(session)
+    if include_registered:
+        return DataEnvelope[WholeMachineRobotOverviewList](data=repository.list_overview(limit))
+    return DataEnvelope[WholeMachineRobotList](data=repository.list_robots(limit))

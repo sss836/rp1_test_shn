@@ -9,7 +9,7 @@ it("uses the scoped research endpoint and expires a stalled response body", asyn
   vi.stubGlobal("fetch", fetchMock);
   const result = researchRobotsApi.list().catch((error: unknown) => error);
   const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-  expect(url).toBe("/api/v1/whole-machine/robots");
+  expect(url).toBe("/api/v1/whole-machine/robots?include_registered=true");
   expect(init.cache).toBe("no-store");
   expect(init.credentials).toBe("include");
   await vi.advanceTimersByTimeAsync(12_000);

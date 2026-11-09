@@ -28,8 +28,13 @@ def view(client, **params):
     return response.json()["data"]
 
 
-def card(client, source_id):
-    return next(item for item in view(client)["items"] if item["source_id"] == source_id)
+def card(client, source_id, **params):
+    return next(item for item in view(client, **params)["items"] if item["source_id"] == source_id)
+
+
+def asset_card(client, asset_id):
+    (item,) = [item for item in view(client, include_registered=True)["items"] if item["asset_id"] == asset_id]
+    return item
 
 
 def robot(robot_id="robot-a", **fields):
@@ -46,9 +51,10 @@ def setup(client, path, **fields):
     return response.json()["data"]
 
 
-def sample(client, part="SYS"):
-    return setup(client, "assets", asset_code=f"RP93.{int(uuid4().hex[:8],16)}-{part}-001", auto_number=False,
-                 creation_scenario="RND_TEST", serial_number="SN-" + uuid4().hex, model="24轴")
+def sample(client, part="SYS", **fields):
+    values = {"asset_code": f"RP93.{int(uuid4().hex[:8],16)}-{part}-001", "auto_number": False,
+              "creation_scenario": "RND_TEST", "serial_number": "SN-" + uuid4().hex, "model": "24轴"}
+    return setup(client, "assets", **(values | fields))
 
 
 def formal_counts(engine):
@@ -72,6 +78,8 @@ def test_real_login_source_replacement_account_scope_and_no_formal_writes(enviro
         assert limited["truncated"] and limited["offline_after_seconds"] == 45
         assert limited["items"][0]["online"] and limited["items"][0]["run"]["name"] == run()["name"]
         assert limited["items"][0]["asset_id"] is None and limited["items"][0]["cases"] == []
+        combined = view(first, limit=1, include_registered=True)["items"][0]
+        assert combined == {**limited["items"][0], "asset_code": None, "asset_name": None}
         assert view(second)["items"] == view(viewer)["items"] == []
         assert sum(item["source_id"] == source for item in view(admin)["items"]) == 2
         assert put(viewer, installation, robot()).status_code == 403
@@ -149,6 +157,62 @@ def test_explicit_binding_is_scoped_and_invalid_batch_does_not_replace_snapshot(
         assert view(second)["items"] == []
 
 
+def test_registered_research_sample_without_heartbeat_respects_asset_visibility(environment):
+    engine, users = environment
+    with signed_in(users["first"]) as owner, signed_in(users["second"]) as other, \
+            signed_in(users["admin"]) as admin, signed_in(users["viewer"]) as viewer:
+        planned = sample(owner, display_name="Planned monitor fixture", serial_number=None)
+        production = sample(owner, creation_scenario="PRODUCTION")
+        module = sample(owner, "ARM")
+        voided = sample(owner)
+        with engine.begin() as db:
+            db.execute(text("""UPDATE test.asset SET voided=true,voided_at=now(),void_reason='Synthetic void'
+                WHERE public_id=:id"""), {"id": voided["id"]})
+        before = formal_counts(engine)
+        expected = {"source_id": None, "robot_id": None, "station_name": None, "last_seen_at": None,
+                    "asset_id": planned["id"], "asset_code": planned["code"], "asset_name": planned["name"],
+                    "serial_number": None, "model": "24轴", "online": False, "run": None, "cases": []}
+        assert asset_card(owner, planned["id"]) == asset_card(admin, planned["id"]) == expected
+        assert view(owner)["items"] == []
+        for client in (other, viewer):
+            assert planned["id"] not in {item["asset_id"] for item in view(client, include_registered=True)["items"]}
+        excluded = {production["id"], module["id"], voided["id"]}
+        assert all(item["asset_id"] not in excluded for item in view(admin, include_registered=True)["items"])
+        assert formal_counts(engine) == before
+
+
+def test_linked_heartbeats_merge_before_limit_without_guessing_unlinked_identity(environment):
+    engine, users = environment
+    with signed_in(users["first"]) as owner:
+        planned = sample(owner, serial_number="Dedup-SN-" + uuid4().hex)
+        registry = asset_card(owner, planned["id"])
+        before = formal_counts(engine)
+        older, newer = uuid4(), uuid4()
+        first = put(owner, older, robot("linked-a", asset_id=planned["id"], run=run()))
+        assert first.status_code == 200, first.text
+        first_id = first.json()["data"]["source_id"]
+        second = put(owner, newer, robot("linked-b", online=False, asset_id=planned["id"]),
+                     robot("unbound", online=False, serial_number=registry["serial_number"]))
+        assert second.status_code == 200, second.text
+        second_id = second.json()["data"]["source_id"]
+        linked, unbound = view(owner, limit=2, include_registered=True)["items"]
+        assert linked["source_id"] == first_id and linked["online"] and linked["run"]
+        assert linked["asset_id"] == planned["id"] and linked["asset_name"] == planned["name"]
+        assert unbound["robot_id"] == "unbound" and unbound["asset_id"] is unbound["asset_code"] is None
+        assert unbound["serial_number"] == linked["serial_number"]
+        assert put(owner, older, robot("linked-a", asset_id=planned["id"]), robot("unbound")).status_code == 200
+        assert put(owner, newer, robot("linked-b", asset_id=planned["id"])).status_code == 200
+        assert [item["robot_id"] for item in view(owner, limit=2, include_registered=True)["items"]] == ["linked-b", "unbound"]
+        assert put(owner, newer, robot("linked-b", online=False, asset_id=planned["id"])).status_code == 200
+        with engine.begin() as db:
+            db.execute(text("""UPDATE integration.whole_machine_presence
+                SET last_seen_at=clock_timestamp()-interval '46 seconds' WHERE public_id=:id"""), {"id": first_id})
+        offline = asset_card(owner, planned["id"])
+        assert offline["source_id"] == second_id and not offline["online"] and offline["run"] is None
+        assert offline["last_seen_at"] and offline["robot_id"] == "linked-b"
+        assert formal_counts(engine) == before
+
+
 def test_case_history_uses_approved_research_publication_and_rechecks_current_visibility(environment):
     from test_archive_imports import import_payload
     from test_archive_imports_integration import intake, quick_payload, sample_bytes
@@ -176,9 +240,6 @@ def test_case_history_uses_approved_research_publication_and_rechecks_current_vi
         setup(admin, f"campaigns/{identity_plan['id']}/contexts", asset_id=asset["id"],
               configuration_id=asset["configuration_id"], test_case_version_id=case["version_id"],
               station_id=station["id"], cycle_code=code+"-VIEW")
-        reported = put(owner, installation, robot(asset_id=asset["id"], run=run()))
-        assert reported.status_code == 200, reported.text
-        source = reported.json()["data"]["source_id"]
 
         def submit(day):
             raw = sample_bytes()
@@ -191,26 +252,35 @@ def test_case_history_uses_approved_research_publication_and_rechecks_current_vi
             return response.json()["data"]
 
         pending = submit(1)
-        assert view(owner)["items"][0]["cases"] == []
+        assert asset_card(owner, asset["id"])["cases"] == []
         rejected = review(admin, {"id": pending["submission_id"], "revision": pending["submission_revision"]}, "REJECTED")
         assert rejected.status_code == 200, rejected.text
-        assert view(owner)["items"][0]["cases"] == []
+        assert asset_card(owner, asset["id"])["cases"] == []
         first_approved, second_approved = submit(2), submit(3)
         for item in (first_approved, second_approved):
             decision = review(admin, {"id": item["submission_id"], "revision": item["submission_revision"]})
             assert decision.status_code == 200, decision.text
         archived = admin.get(f"/api/v1/archives/{second_approved['id']}").json()["data"]
         expected = [{"case_code": case["code"], "test_name": case["name"], "execution_id": archived["execution_id"]}]
-        assert view(owner)["items"][0]["cases"] == expected
+        registry = asset_card(owner, asset["id"])
+        assert registry["cases"] == expected and registry["last_seen_at"] is None and registry["source_id"] is None
+        reported = put(owner, installation, robot(asset_id=asset["id"], run=run()))
+        assert reported.status_code == 200, reported.text
+        source = reported.json()["data"]["source_id"]
+        assert asset_card(owner, asset["id"])["cases"] == expected
+        assert put(owner, installation, robot(online=False, asset_id=asset["id"])).status_code == 200
+        offline = asset_card(owner, asset["id"])
+        assert offline["cases"] == expected and not offline["online"] and offline["last_seen_at"] is not None
         with engine.begin() as db:
             db.execute(text("DELETE FROM iam.user_campaign_access WHERE campaign_id=(SELECT id FROM test.test_campaign WHERE public_id=:id) AND user_id=(SELECT id FROM iam.app_user WHERE username=:name)"),
                        {"id": campaign["id"], "name": users["first"]})
-        hidden_history = view(owner)["items"][0]
+        hidden_history = asset_card(owner, asset["id"])
         assert hidden_history["asset_id"] == asset["id"] and hidden_history["cases"] == []
         assert card(admin, source)["cases"] == expected
         with engine.begin() as db:
             db.execute(text("DELETE FROM iam.user_campaign_access WHERE campaign_id=(SELECT id FROM test.test_campaign WHERE public_id=:id) AND user_id=(SELECT id FROM iam.app_user WHERE username=:name)"),
                        {"id": identity_plan["id"], "name": users["first"]})
-        hidden_asset = view(owner)["items"][0]
+        hidden_asset = card(owner, source, include_registered=True)
         assert hidden_asset["asset_id"] is hidden_asset["serial_number"] is hidden_asset["model"] is hidden_asset["run"] is None
+        assert hidden_asset["asset_code"] is hidden_asset["asset_name"] is None
         assert hidden_asset["cases"] == []

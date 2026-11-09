@@ -20,8 +20,13 @@ const first: ResearchRobot = {
 };
 const second: ResearchRobot = {
   ...first, source_id: "RND-B", station_name: "RD-02", serial_number: null, model: null,
-  online: false, last_seen_at: null, asset_id: null, cases: [],
+  online: false, last_seen_at: "2026-11-10T03:58:00Z", asset_id: null, cases: [],
   run: { name: "旧录制不得显示", started_at: null }
+};
+const planned: ResearchRobot = {
+  source_id: null, robot_id: null, station_name: null, serial_number: null, model: "24轴",
+  online: false, last_seen_at: null, asset_id: asset, asset_code: "RP1.3-SYS-001", asset_name: "M1",
+  run: null, cases: first.cases
 };
 
 function mount() {
@@ -49,10 +54,62 @@ it("counts the returned robots and combines station, identity search and connect
   expect(filters.getByRole("button", { name: "离线 1" })).toBeTruthy();
   fireEvent.change(screen.getByRole("combobox", { name: "研发工位" }), { target: { value: JSON.stringify("RD-02") } });
   expect(screen.getAllByRole("article").map(item => item.getAttribute("aria-label"))).toEqual(["机器人 RP1-007 · RND-B"]);
-  fireEvent.change(screen.getByRole("searchbox", { name: "搜索研发机器人" }), { target: { value: "000az" } });
+  fireEvent.change(screen.getByRole("searchbox", { name: "搜索研发样品和机器人" }), { target: { value: "000az" } });
   expect(screen.queryByRole("article")).toBeNull();
   fireEvent.change(screen.getByRole("combobox", { name: "研发工位" }), { target: { value: "" } });
   expect(screen.getAllByRole("article").map(item => item.getAttribute("aria-label"))).toEqual(["机器人 RP1-007 · RND-A"]);
+});
+
+it("displays a registered sample with its own identity and history before any collector reports it", async () => {
+  vi.mocked(researchRobotsApi.list).mockResolvedValue({
+    items: [planned, second], as_of_at: asOf, offline_after_seconds: 45
+  });
+  const navigate = mount();
+  const sample = await screen.findByRole("article", { name: "样品 RP1.3-SYS-001" });
+  expect(within(sample).getByRole("heading", { name: "M1" })).toBeTruthy();
+  expect(within(sample).getByText("24轴")).toBeTruthy();
+  expect(within(sample).getByText("未接入")).toBeTruthy();
+  expect(within(sample).queryByText(/机器人 ID|工位未登记/)).toBeNull();
+  const summary = screen.getByLabelText("研发机器人连接统计");
+  expect(summary.textContent).toMatch(/样品档案 1 份.*已上报 1 台.*在线 0 台.*离线 1 台.*未接入 1 份/);
+  const filters = within(screen.getByRole("group", { name: "研发机器人连接筛选" }));
+  fireEvent.click(filters.getByRole("button", { name: "离线 1" }));
+  expect(screen.queryByRole("article", { name: "样品 RP1.3-SYS-001" })).toBeNull();
+  fireEvent.click(filters.getByRole("button", { name: "未接入 1" }));
+  const search = screen.getByRole("searchbox", { name: "搜索研发样品和机器人" });
+  fireEvent.change(search, { target: { value: "rp1.3-sys-001" } });
+  const matching = screen.getByRole("article", { name: "样品 RP1.3-SYS-001" });
+  fireEvent.click(within(matching).getByRole("button", { name: "聚焦样品" }));
+  expect(screen.getByRole("heading", { name: "当前样品 · M1" })).toBeTruthy();
+  expect(screen.getByText("机器人 ID").nextElementSibling?.textContent).toBe("未接入");
+  expect(screen.getByText("上位机来源").nextElementSibling?.textContent).toBe("未接入");
+  expect(screen.getByText("实机 SN").nextElementSibling?.textContent).toBe("待绑定");
+  expect(screen.getByText("在上位机关联平台样品并上报后显示录制状态")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "查看样品档案" }));
+  expect(navigate).toHaveBeenCalledWith("asset", asset);
+  fireEvent.click(screen.getByRole("button", { name: "查看测试记录" }));
+  expect(navigate).toHaveBeenCalledWith("execution", execution);
+});
+
+it("keeps focus on the same sample after an explicitly linked collector starts reporting", async () => {
+  vi.mocked(researchRobotsApi.list).mockResolvedValue({
+    items: [planned, second], as_of_at: asOf, offline_after_seconds: 45
+  });
+  mount();
+  const sample = await screen.findByRole("article", { name: "样品 RP1.3-SYS-001" });
+  fireEvent.click(within(sample).getByRole("button", { name: "聚焦样品" }));
+  vi.mocked(researchRobotsApi.list).mockResolvedValue({
+    items: [second, { ...first, asset_code: planned.asset_code, asset_name: planned.asset_name }],
+    as_of_at: asOf, offline_after_seconds: 45
+  });
+  fireEvent.click(screen.getByRole("button", { name: "刷新研发机器人" }));
+  await screen.findByRole("heading", { name: "当前机器人 · M1" });
+  const strip = within(screen.getByRole("group", { name: "选择聚焦机器人" }));
+  expect(strip.getByRole("button", { name: "M1 · RP1.3-SYS-001 · RND-A" }).getAttribute("aria-pressed")).toBe("true");
+  expect(strip.getAllByRole("button")).toHaveLength(2);
+  expect(screen.getByText("机器人 ID").nextElementSibling?.textContent).toBe("RP1-007");
+  expect(screen.getByText("实机 SN").nextElementSibling?.textContent).toBe("000aZ");
+  expect(screen.getByText("录制 A")).toBeTruthy();
 });
 
 it("switches focus by source and opens the exact approved execution and linked asset", async () => {

@@ -4,7 +4,12 @@ from uuid import UUID
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
-from app.schemas.whole_machine_presence import WholeMachineHeartbeat, WholeMachinePresenceReceipt, WholeMachineRobotList
+from app.schemas.whole_machine_presence import (
+    WholeMachineHeartbeat,
+    WholeMachinePresenceReceipt,
+    WholeMachineRobotList,
+    WholeMachineRobotOverviewList,
+)
 
 
 class WholeMachinePresenceRepository:
@@ -24,3 +29,8 @@ class WholeMachinePresenceRepository:
         result = self.session.execute(text("SELECT integration.list_whole_machine_robots(:limit)"),
             {"limit": limit}).scalar_one()
         return WholeMachineRobotList.model_validate(result)
+
+    def list_overview(self, limit: int) -> WholeMachineRobotOverviewList:
+        result = self.session.execute(text("SELECT integration.list_whole_machine_overview(:limit)"),
+            {"limit": limit}).scalar_one()
+        return WholeMachineRobotOverviewList.model_validate(result)

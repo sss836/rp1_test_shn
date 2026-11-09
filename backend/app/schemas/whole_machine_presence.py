@@ -72,21 +72,40 @@ class WholeMachineApprovedCase(BaseModel):
     execution_id: UUID
 
 
-class WholeMachineRobotView(BaseModel):
-    source_id: UUID
-    robot_id: str
-    station_name: str
+class WholeMachineRobotDetails(BaseModel):
     serial_number: str | None
     model: str | None
     online: bool
-    last_seen_at: AwareDatetime
     asset_id: UUID | None
     run: WholeMachineRun | None
     cases: list[WholeMachineApprovedCase]
 
 
-class WholeMachineRobotList(BaseModel):
-    items: list[WholeMachineRobotView]
+class WholeMachineRobotView(WholeMachineRobotDetails):
+    source_id: UUID
+    robot_id: str
+    station_name: str
+    last_seen_at: AwareDatetime
+
+
+class WholeMachineRobotOverviewView(WholeMachineRobotDetails):
+    source_id: UUID | None
+    robot_id: str | None
+    station_name: str | None
+    last_seen_at: AwareDatetime | None
+    asset_code: str | None
+    asset_name: str | None
+
+
+class WholeMachineRobotListMeta(BaseModel):
     as_of_at: AwareDatetime
     offline_after_seconds: int
     truncated: bool
+
+
+class WholeMachineRobotList(WholeMachineRobotListMeta):
+    items: list[WholeMachineRobotView]
+
+
+class WholeMachineRobotOverviewList(WholeMachineRobotListMeta):
+    items: list[WholeMachineRobotOverviewView]

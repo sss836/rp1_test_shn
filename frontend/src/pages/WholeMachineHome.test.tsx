@@ -74,7 +74,7 @@ it("keeps the original system scope screen without pretending to bind it to one 
 it("defaults to the research robot overview and does not fetch factory data", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } }); clients.push(client);
   render(<QueryClientProvider client={client}><WholeMachineHome navigate={vi.fn()} onRecords={vi.fn()} /></QueryClientProvider>);
-  await screen.findByText("暂无研发机器人");
+  await screen.findByText("暂无研发样品或机器人");
   expect(screen.getByRole("button", { name: "机器人总览" }).getAttribute("aria-pressed")).toBe("true");
   expect(screen.queryByTestId("original-home")).toBeNull();
   expect(robotFactoryApi.robots).not.toHaveBeenCalled();

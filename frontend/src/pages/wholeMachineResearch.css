@@ -29,6 +29,7 @@
 .research-connection { display: inline-flex; width: fit-content; align-items: center; gap: 5px; padding: 3px 7px; border: 1px solid var(--line); border-radius: 4px; background: var(--surface-subtle); color: var(--muted); font-size: 11px; font-weight: 650; white-space: nowrap; }
 .research-connection.online { border-color: var(--success-bg); background: var(--success-bg); color: var(--success); }
 .research-connection.unknown { border-color: var(--warning-bg); background: var(--warning-bg); color: var(--warning); }
+.research-connection.unconnected i { border: 1px solid currentColor; background: transparent; }
 .research-card-model { padding: 0 0 8px; text-align: center; }
 .research-card-model img { display: block; margin: 0 auto; object-fit: contain; }
 .research-card-model h2 { margin: 0; color: var(--text); font-size: 16px; overflow-wrap: anywhere; }

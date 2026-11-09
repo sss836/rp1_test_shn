@@ -9,7 +9,7 @@
 1. 上位机从本机 `/api/v1/station/display-presence` 读取配置中的实机连接状态和活动录制元数据。在线判定要求 ROS2 数据仍在到达。直接连接模式可用当前真实预览上报在线状态，站点模式同时可读取当前活动录制。原有本地记录和曲线按原路径保存、查询。
 2. 在顶栏用具备研发执行权限的账号登录后，后台任务每 10 秒尝试更新一次平台快照。只带工位、采集 ID、在线状态、可选样品绑定和活动录制元数据。任务只允许一个请求周期在途，本机读取限时 2 秒，平台请求限时 4 秒。瞬时失败由下一轮重新观察，任务不会累积为待上传文件。
 3. 平台验证人员会话、CSRF 和样品访问权，以账号与安装实例为键原子替换快照。每个来源至多 32 台，数据存储在 `integration.whole_machine_presence`。心跳超过 45 秒、会话被撤销或收到显式离线时，查询返回离线并清除当前录制的展示。站点网络中断时由平台的超时规则兜底。登录可选，登出、过期或关闭上位机时停止后台任务。
-4. 大屏每 5 秒读取 `/api/v1/whole-machine/robots`。浏览器连接故障时标记待确认，撤下当前录制。研发执行员查看自己上报的来源，系统管理员可查看全部来源。样品档案和历史用例还需满足对应资源的当前访问权。卡片计数以已上报的来源和采集 ID 为单位，计划样品在样品中心维护。
+4. 大屏每 5 秒读取 `/api/v1/whole-machine/robots?include_registered=true`。机器人总览和单机聚焦同时显示有权查看的整机研发样品档案与实际上报的设备。档案在首次关联上报前显示「未接入」，收到过上报且失去连接后显示「离线」。按显式样品关联将档案和上报合为一张卡，样品编号、机器人采集 ID 和实机 SN 各自显示。页面分开统计档案、已上报及连接状态。浏览器读取失败时，上报状态显示「待确认」并隐藏当前录制。样品中心负责维护档案。
 5. 正式研发用例来自已关联样品的已批准归档执行，按用例去重并链接最近一次符合条件的执行记录。录制中的名称仅来自本地活动记录。正式上传继续要求结束、核实、提交和审批，心跳不写归档、审批、执行时长或 MTBF。
 
 ## 工位样品关联
@@ -28,7 +28,7 @@
 ## 代码入口
 
 - 平台前端 `frontend/src/pages/WholeMachineResearch.tsx` 管理总览筛选、单机聚焦、状态失效和记录跳转。`WholeMachineHome.tsx` 根据研发或工厂分区选择对应页面。
-- 平台 API `backend/app/api/routes/whole_machine_presence.py` 提供心跳和只读列表。`database/sql/065_whole_machine_research_presence.sql` 限制快照写入、在线判定和批准历史的查询范围。
+- 平台 API `backend/app/api/routes/whole_machine_presence.py` 提供心跳和只读列表。`database/sql/065_whole_machine_research_presence.sql` 定义快照写入。`database/sql/066_whole_machine_registered_cards.sql` 按当前权限查询登记档案、最近有效来源和已批准的用例历史。
 - 上位机 `src/rp1_monitor/station.py` 提供精简的本地只读状态，`src/rp1_monitor/display_presence.py` 的 `DisplayPublisher` 在后台发送快照，`desktop_platform.py` 把定时任务绑定到顶栏登录会话。
 
 ## 验证范围
