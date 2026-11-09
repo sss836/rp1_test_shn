@@ -5,6 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import WholeMachineHome from "./WholeMachineHome";
 import { robotFactoryApi, type FactoryRobot } from "../robotFactoryApi";
+import { researchRobotsApi } from "../researchRobotsApi";
 
 vi.mock("../auth", () => ({ useAuth: () => ({ session: { user: { id: "fixture-reader", role: "VIEWER" } } }) }));
 vi.mock("./HomePage", () => ({ HomePage: ({ assetKind }: { assetKind: string }) => <div data-testid="original-home">{assetKind}</div> }));
@@ -17,7 +18,10 @@ function mount() {
   fireEvent.click(screen.getByRole("button", { name: "工厂测试" }));
   return onRecords;
 }
-beforeEach(() => { vi.spyOn(robotFactoryApi, "robots").mockResolvedValue({ items: [robot("PC-01", true, "SN-A"), robot("PC-02", false, "SN-B")], as_of_at: "2026-11-05T00:00:01Z", offline_after_seconds: 45 }); });
+beforeEach(() => {
+  vi.spyOn(robotFactoryApi, "robots").mockResolvedValue({ items: [robot("PC-01", true, "SN-A"), robot("PC-02", false, "SN-B")], as_of_at: "2026-11-05T00:00:01Z", offline_after_seconds: 45 });
+  vi.spyOn(researchRobotsApi, "list").mockResolvedValue({ items: [], as_of_at: "2026-11-05T00:00:01Z", offline_after_seconds: 45 });
+});
 afterEach(() => { cleanup(); clients.splice(0).forEach(client => client.clear()); vi.restoreAllMocks(); });
 
 it("keeps same robot IDs from different sources separate and navigates with the exact source", async () => {
@@ -61,15 +65,18 @@ it("removes online claims after a failed refresh and preserves historical cases"
 it("keeps the original system scope screen without pretending to bind it to one robot", async () => {
   mount(); await screen.findAllByRole("article");
   fireEvent.click(screen.getByRole("button", { name: "研发测试" }));
+  fireEvent.click(screen.getByRole("button", { name: "研发统计" }));
   expect(screen.getByTestId("original-home").textContent).toBe("WHOLE_MACHINE");
   expect(screen.getByText(/按已关联的测试范围汇总/)).toBeTruthy();
   await waitFor(() => expect(screen.queryByRole("article")).toBeNull());
 });
 
-it("defaults to research and does not fetch factory data for the research dashboard", () => {
+it("defaults to the research robot overview and does not fetch factory data", async () => {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } }); clients.push(client);
   render(<QueryClientProvider client={client}><WholeMachineHome navigate={vi.fn()} onRecords={vi.fn()} /></QueryClientProvider>);
-  expect(screen.getByTestId("original-home").textContent).toBe("WHOLE_MACHINE");
+  await screen.findByText("暂无研发机器人");
+  expect(screen.getByRole("button", { name: "机器人总览" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.queryByTestId("original-home")).toBeNull();
   expect(robotFactoryApi.robots).not.toHaveBeenCalled();
   expect(screen.queryByRole("article")).toBeNull();
 });

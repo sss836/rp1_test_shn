@@ -4,7 +4,7 @@ import { ArrowRight, RefreshCw } from "lucide-react";
 import { useAuth } from "../auth";
 import { robotFactoryApi, type FactoryRobot } from "../robotFactoryApi";
 import { EmptyState, ErrorState, LoadingState, PageTitle } from "../components/Workbench";
-import { HomePage } from "./HomePage";
+import { WholeMachineResearch } from "./WholeMachineResearch";
 import type { TargetPartCode } from "../types";
 import "./wholeMachineHome.css";
 
@@ -18,7 +18,7 @@ function RobotCard({ robot, online, onRecords }: { robot: FactoryRobot; online: 
 }
 
 export default function WholeMachineHome({ navigate, onRecords, dataDomain, onDomainChange }: {
-  navigate: (view: "assets" | "test-case", id?: string, part?: TargetPartCode) => void;
+  navigate: (view: "assets" | "test-case" | "asset" | "execution", id?: string, part?: TargetPartCode) => void;
   onRecords: (robotId: string, sourceId: string) => void;
   dataDomain?: "RESEARCH" | "FACTORY";
   onDomainChange?: (domain: "RESEARCH" | "FACTORY") => void;
@@ -45,7 +45,7 @@ export default function WholeMachineHome({ navigate, onRecords, dataDomain, onDo
   const visible = robots.filter(robot => (filter === "all" || (filter === "online" ? online(robot) : !online(robot))) && [robot.robot_id, robot.serial_number, robot.station_name].some(value => (value ?? "").toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
   return <div className="whole-machine-home">
     <nav className="whole-home-tabs" aria-label="整机数据分区"><button type="button" aria-pressed={domain === "RESEARCH"} onClick={() => changeDomain("RESEARCH")}>研发测试</button><button type="button" aria-pressed={domain === "FACTORY"} onClick={() => changeDomain("FACTORY")}>工厂测试</button></nav>
-    {domain === "RESEARCH" ? <><p className="whole-focus-scope">研发可靠性测试按已关联的测试范围汇总。工厂整机结果在“工厂测试”中单独查看。</p><HomePage assetKind="WHOLE_MACHINE" navigate={navigate} /></> : <section className="whole-robot-overview">
+    {domain === "RESEARCH" ? <WholeMachineResearch navigate={navigate} /> : <section className="whole-robot-overview">
       <PageTitle eyebrow="FACTORY TEST CONTROL" title="整机工厂测试总控" trailing={<button type="button" className="whole-refresh" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw aria-hidden="true" />{query.isFetching ? "读取中" : "刷新"}</button>} />
       <div className="whole-overview-summary"><span>机器人总览</span><strong>本页 {robots.length} 台</strong><span>{robots.filter(online).length} 在线</span><span>{robots.filter(robot => !online(robot)).length} 离线</span></div>
       {query.data?.truncated && <p role="status" className="whole-connection-notice">当前仅显示来源接口返回的前 {robots.length} 台，搜索和连接状态筛选只作用于本页；更多历史请在工厂结果中按 SN 或上位机查询。</p>}

@@ -22,6 +22,7 @@ from app.api.routes import (
     dashboard,
     health,
     hmi_presence,
+    whole_machine_presence,
     factory_monitor,
     factory_robots,
     hmi_updates,
@@ -169,6 +170,7 @@ app.include_router(assistant_permissions.router)
 from app.api.routes import assistant_support
 app.include_router(assistant_support.router)
 app.include_router(hmi_presence.router)
+app.include_router(whole_machine_presence.router)
 app.include_router(factory_monitor.router)
 app.include_router(factory_robots.router)
 app.include_router(hmi_updates.router)
