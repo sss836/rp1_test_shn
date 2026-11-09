@@ -72,8 +72,13 @@ async def upload(request: Request, payload: Annotated[FactoryRobotUpload, Query(
 
     def save():
         parsed = parse_result_csv(raw, payload.source_id, payload.source_kind)
-        metadata = {**payload.model_dump(mode="json"), **parsed, "protocol": "reliability_v1", "public_id": str(uuid4())}
-        archive = FactoryRobotRepository(session).create(metadata, idempotency_key)
+        metadata = {**payload.model_dump(mode="json", exclude_none=True), **parsed, "protocol": "reliability_v1", "public_id": str(uuid4())}
+        try:
+            archive = FactoryRobotRepository(session).create(metadata, idempotency_key)
+        except DBAPIError as exc:
+            if getattr(exc.orig, "sqlstate", "") == "PT003":
+                raise ApiError(409, "factory_trace_required", "已有追溯证据的CSV不能省略清单，请保留原件并重新选择完整证据。") from exc
+            raise
         storage().put(archive["id"], raw, payload.sha256)
         # Keep upload receipts bounded. Detail rows are retrieved separately.
         return {key: archive[key] for key in ("id", "source_id", "robot_id", "serial_number", "source_kind", "sha256", "size_bytes", "status", "revision", "formal_statistics_eligible")}
@@ -104,3 +109,42 @@ def review(archive_id: UUID, payload: FactoryRobotReview, _: Reviewer, session: 
             storage().read(archive["id"], archive["size_bytes"], archive["sha256"])
         return repository.review(archive_id, payload.model_dump(mode="json"), idempotency_key, archive["sha256"])
     return operation(save)
+
+
+@router.post("/robot-result-archives/{archive_id}/trace")
+async def attach_trace(archive_id: UUID, request: Request, _: Operator, session: DbSession):
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() != "application/json":
+        raise ApiError(415, "factory_trace_content_type", "追溯清单须使用application/json。")
+    raw = bytearray()
+    async for chunk in request.stream():
+        if len(raw) + len(chunk) > 8 * 1024**2:
+            raise ApiError(413, "factory_trace_too_large", "追溯清单超过8MiB。")
+        raw.extend(chunk)
+    try:
+        value = bytes(raw).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ApiError(422, "invalid_factory_trace", "追溯清单必须是UTF-8。") from exc
+    def save():
+        from app.services.factory_result_trace import validate_trace
+        repository = FactoryRobotRepository(session)
+        archive = repository.get(archive_id)
+        validate_trace(value, archive)
+        try:
+            return repository.attach_trace(archive_id, value)
+        except DBAPIError as exc:
+            state = getattr(exc.orig, "sqlstate", "")
+            if state == "PT004":
+                raise ApiError(409, "factory_trace_not_declared", "此归档未预声明追溯清单。请同时选择CSV原件和同名清单重新提交。") from exc
+            if state in {"PT001", "PT002"}:
+                code = "factory_trace_conflict" if state == "PT001" else "factory_trace_state_conflict"
+                raise ApiError(409, code, "归档证据已固定或已审核，请保留本地原件并核对。") from exc
+            raise
+    return await run_in_threadpool(operation, save)
+
+
+@router.get("/robot-result-archives/{archive_id}/trace")
+def trace(archive_id: UUID, _: Reader, session: DbSession):
+    item = FactoryRobotRepository(session).trace(archive_id)
+    return Response(item["raw_manifest"].encode("utf-8"), media_type="application/json", headers={
+        "Cache-Control": "no-store", "X-Content-SHA256": item["sha256"],
+        "X-RP1-Evidence-Scope": "local-summary-provenance-not-signed-instrument-evidence"})

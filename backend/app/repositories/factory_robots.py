@@ -9,10 +9,12 @@ from app.core.errors import ApiError
 
 DETAIL = """SELECT a.public_id AS id,a.id AS cursor,a.source_id,a.robot_id,a.source_kind,
  a.serial_number,a.model,a.protocol,a.filename,a.size_bytes,a.sha256,a.verified,a.completed,
- a.reason,a.status,a.revision,a.columns,a.row_count,a.created_at,
+ a.reason,a.status,a.revision,a.columns,a.row_count,a.created_at,a.trace_sha256,
  previous.public_id AS previous_archive_id,
  integration.robot_result_actor_name(a.id,a.owner_id) AS owner_name,
- (iam.can_review_factory() AND a.status='PENDING') AS can_review,
+ (iam.can_review_factory() AND a.status='PENDING' AND (a.trace_sha256 IS NULL OR EXISTS(SELECT 1 FROM integration.robot_result_trace ready WHERE ready.archive_id=a.id)) AND (NOT integration.robot_result_requires_quality(a.id) OR iam.current_user_role() IN ('SYSTEM_ADMIN','FACTORY_REVIEWER'))) AS can_review,
+ integration.robot_result_requires_quality(a.id) AS requires_quality_review,
+ EXISTS(SELECT 1 FROM integration.robot_result_trace t WHERE t.archive_id=a.id) AS has_trace_manifest,
  false AS formal_statistics_eligible,'FACTORY' AS data_domain,
  (SELECT count(*) FROM integration.robot_result_row r WHERE r.archive_id=a.id AND r.suite='SYS' AND r.level='项目') AS project_count
  FROM integration.robot_result_archive a
@@ -92,6 +94,11 @@ class FactoryRobotRepository:
             raise ApiError(404, "factory_result_not_found", "工厂结果归档不存在或当前账号不可见。")
         item = dict(result)
         if history:
+            trace = self.session.execute(text("""SELECT t.sha256,t.created_at,
+              integration.robot_result_actor_name(a.id,t.actor_id) AS submitted_by
+              FROM integration.robot_result_trace t JOIN integration.robot_result_archive a ON a.id=t.archive_id
+              WHERE a.public_id=:id"""), {"id": public_id}).mappings().first()
+            item["trace_manifest"] = dict(trace) if trace else None
             item["rows"] = [dict(row) for row in self.session.execute(text("""SELECT r.record_id,r.version,r.cell_values AS values,
               r.case_code,r.test_name,r.level,r.suite,r.original_check_id,r.verdict,r.row_sha256
               FROM integration.robot_result_row r JOIN integration.robot_result_archive a ON a.id=r.archive_id
@@ -111,3 +118,18 @@ class FactoryRobotRepository:
         reference = self.session.execute(text("SELECT integration.review_robot_result_archive(:id,CAST(:p AS jsonb),:key,:sha)"),
             {"id": public_id, "p": json.dumps(payload, ensure_ascii=False), "key": key, "sha": file_sha256}).scalar_one()
         return self.get(reference)
+
+    def attach_trace(self, public_id, raw):
+        digest = self.session.execute(text("SELECT integration.attach_robot_result_trace(:id,:raw)"),
+            {"id": public_id, "raw": raw}).scalar_one()
+        return {"id": str(public_id), "trace_sha256": digest, "formal_statistics_eligible": False}
+
+    def trace(self, public_id):
+        self.get(public_id, history=False)
+        row = self.session.execute(text("""SELECT t.raw_manifest,t.sha256,t.created_at,
+          integration.robot_result_actor_name(a.id,t.actor_id) AS submitted_by
+          FROM integration.robot_result_trace t JOIN integration.robot_result_archive a ON a.id=t.archive_id
+          WHERE a.public_id=:id"""), {"id": public_id}).mappings().first()
+        if row is None:
+            raise ApiError(404, "factory_trace_missing", "此归档没有追溯清单，不能据此声称证据完整。")
+        return dict(row)

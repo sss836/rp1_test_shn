@@ -51,6 +51,7 @@ class FactoryRobotUpload(FactoryRobotModel):
     filename: str = Field(min_length=5, max_length=200)
     size_bytes: int = Field(ge=1, le=4 * 1024**2)
     sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    trace_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
     verified: bool
     completed: bool
     reason: str = Field(min_length=1, max_length=300)

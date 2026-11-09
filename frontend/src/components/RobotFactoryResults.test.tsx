@@ -175,3 +175,21 @@ it("labels a failed cached detail as history, suspends review and recovers only 
   expect(detail.getByText(/审核状态版本 2/)).toBeTruthy();
   expect(robotFactoryApi.review).not.toHaveBeenCalled();
 });
+
+it("labels missing provenance and blocks pending declared trace without adding test steps", async () => {
+  vi.mocked(robotFactoryApi.detail).mockResolvedValue(record({ trace_sha256: "b".repeat(64), has_trace_manifest: false, can_review: false }));
+  mount("result-a");
+  await screen.findByText(/追溯清单待续传/);
+  expect(screen.queryByRole("button", { name: "批准整机工厂汇总" })).toBeNull();
+  expect(robotFactoryApi.review).not.toHaveBeenCalled();
+});
+
+it("shows authenticated trace submitter and download without equating local OS identity to approval", async () => {
+  vi.mocked(robotFactoryApi.detail).mockResolvedValue(record({ has_trace_manifest: true, requires_quality_review: true, can_review: false,
+    trace_manifest: { sha256: "b".repeat(64), created_at: "2026-11-09T00:00:00Z", submitted_by: "中央提交账号" } }));
+  mount("result-a");
+  await screen.findByText(/批准需质量审核员或管理员处理/);
+  expect(screen.getByRole("link", { name: "下载追溯清单" }).getAttribute("href")).toBe("/api/v1/factory/robot-result-archives/result-a/trace");
+  expect(screen.getByText(/清单提交人：中央提交账号/)).toBeTruthy();
+  expect(screen.getByText(/本地操作系统身份不等于中央认证审核人/)).toBeTruthy();
+});

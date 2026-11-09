@@ -8,6 +8,7 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
+from uuid import uuid4
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -62,6 +63,57 @@ def claim_job(session: Session, worker_id: str) -> dict[str, Any] | None:
         {"worker_id": worker_id},
     ).mappings().first()
     return dict(row) if row else None
+
+
+def _lock_owned_job(session: Session, job: dict[str, Any]) -> dict[str, Any] | None:
+    """Fence both late success and late failure after lease recovery.
+
+    Call only after input reads: holding this lock during computation would block
+    the enqueue triggers used by ingestion. Keep it through publication/commit.
+    """
+    row = session.execute(
+        text("""
+            SELECT * FROM reliability.recompute_job
+            WHERE id = :job_id AND status = 'PROCESSING'
+              AND locked_by = :locked_by AND locked_at = :locked_at
+              AND attempts = :attempts
+            FOR UPDATE
+        """),
+        {"job_id": job["id"], "locked_by": job["locked_by"],
+         "locked_at": job["locked_at"], "attempts": job["attempts"]},
+    ).mappings().first()
+    return dict(row) if row else None
+
+
+def _requeue_changed_inputs(session: Session, job: dict[str, Any], current: dict[str, Any]) -> bool:
+    if current["input_generation"] == job["input_generation"]:
+        return False
+    session.execute(
+        text("""
+            UPDATE reliability.recompute_job
+            SET status = 'PENDING', attempts = 0, available_at = clock_timestamp(),
+                completed_at = NULL, locked_by = NULL, locked_at = NULL,
+                last_error = '', updated_at = clock_timestamp()
+            WHERE id = :job_id
+        """), {"job_id": job["id"]},
+    )
+    return True
+
+
+def _defer_contended_job(session: Session, job: dict[str, Any]) -> None:
+    """Do not spend a failure attempt or abandon a claim on lock contention."""
+    if _lock_owned_job(session, job) is None:
+        return
+    session.execute(
+        text("""
+            UPDATE reliability.recompute_job
+            SET status = 'PENDING', attempts = GREATEST(attempts - 1, 0),
+                available_at = clock_timestamp() + interval '1 second',
+                completed_at = NULL, locked_by = NULL, locked_at = NULL,
+                updated_at = clock_timestamp()
+            WHERE id = :job_id
+        """), {"job_id": job["id"]},
+    )
 
 
 def _interval_rows(
@@ -147,6 +199,31 @@ def _failure_rows(
 
 
 def process_job(session: Session, job: dict[str, Any]) -> None:
+    # The recovery scanner skips live calculation transactions, even when they
+    # exceed the lease timeout. Crash/rollback automatically releases the lock.
+    active = session.execute(
+        text("SELECT pg_try_advisory_xact_lock(hashtextextended('mtbf-job:' || CAST(:job_id AS text), 0))"),
+        {"job_id": job["id"]},
+    ).scalar_one()
+    if not active:
+        _defer_contended_job(session, job)
+        return
+    # A claim may have been recovered while this process was paused before
+    # obtaining the activity lock. Never read all inputs for a superseded claim.
+    owned = session.execute(
+        text("""
+            SELECT EXISTS (
+                SELECT 1 FROM reliability.recompute_job
+                WHERE id = :job_id AND status = 'PROCESSING'
+                  AND locked_by = :locked_by AND locked_at = :locked_at
+                  AND attempts = :attempts
+            )
+        """),
+        {"job_id": job["id"], "locked_by": job["locked_by"],
+         "locked_at": job["locked_at"], "attempts": job["attempts"]},
+    ).scalar_one()
+    if not owned:
+        return
     campaign_id = job.get("campaign_id")
     scope_id = job.get("scope_id")
     if not campaign_id or not scope_id:
@@ -315,6 +392,14 @@ def process_job(session: Session, job: dict[str, Any]) -> None:
     input_hash = hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
     actor_id = session.execute(text("SELECT iam.current_user_id()" )).scalar_one()
 
+    current = _lock_owned_job(session, job)
+    if current is None:
+        logger.info("job_claim_superseded", extra={"job_id": job["id"]})
+        return
+    if _requeue_changed_inputs(session, job, current):
+        logger.info("job_inputs_changed", extra={"job_id": job["id"]})
+        return
+
     run = session.execute(
         text(
             """
@@ -437,6 +522,9 @@ def process_job(session: Session, job: dict[str, Any]) -> None:
 
 
 def fail_job(session: Session, job: dict[str, Any], error: Exception) -> None:
+    current = _lock_owned_job(session, job)
+    if current is None or _requeue_changed_inputs(session, job, current):
+        return
     dead_letter = job["attempts"] >= job["max_attempts"]
     delay_seconds = min(300, 2 ** max(job["attempts"], 1))
     session.execute(
@@ -464,7 +552,7 @@ def fail_job(session: Session, job: dict[str, Any], error: Exception) -> None:
 
 def run_worker() -> None:
     settings = get_settings()
-    worker_id = f"mtbf-worker-{int(time.time())}"
+    worker_id = f"mtbf-worker-{uuid4()}"
     logger.info("worker_started", extra={"worker_id": worker_id})
     while True:
         job: dict[str, Any] | None = None

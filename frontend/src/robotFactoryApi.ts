@@ -19,8 +19,10 @@ export type RobotResultArchive = {
   revision: number; source_kind: "real" | "simulated"; verified: boolean; completed: boolean;
   reason: string; owner_name: string; created_at: string; can_review?: boolean;
   formal_statistics_eligible: boolean;
+  trace_sha256?: string | null; has_trace_manifest?: boolean; requires_quality_review?: boolean;
 };
 export type RobotResultDetail = RobotResultArchive & {
+  trace_manifest?: { sha256: string; created_at: string; submitted_by: string } | null;
   columns: string[];
   rows: Array<{ record_id: string; version: number; values: string[]; case_code: string; test_name: string; level: string; verdict: string }>;
   review_history: Array<{ decision: string; reason: string; reviewer_name?: string; reviewed_at?: string; created_at?: string; revision?: number }>;
@@ -59,6 +61,7 @@ export const robotFactoryApi = {
   robots(signal?: AbortSignal) { return apiRequest<FactoryRobotList>("/api/v1/factory/robots", { signal, timeoutMs: 12_000 }); },
   list(filters: RobotResultFilters, signal?: AbortSignal) { return apiRequest<{ items: RobotResultArchive[]; next_cursor: number | null; as_of_at: string }>(`/api/v1/factory/robot-result-archives?${query({ ...filters, limit: 50 })}`, { signal, timeoutMs: 12_000 }); },
   detail(id: string, signal?: AbortSignal) { return apiRequest<RobotResultDetail>(`/api/v1/factory/robot-result-archives/${encodeURIComponent(id)}`, { signal, timeoutMs: 12_000 }); },
+  traceHref(id: string) { return `/api/v1/factory/robot-result-archives/${encodeURIComponent(id)}/trace`; },
   fileHref(id: string) { return `/api/v1/factory/robot-result-archives/${encodeURIComponent(id)}/file`; },
   async upload(file: File, metadata: RobotResultUpload, key: string, signal?: AbortSignal) {
     const receipt = await apiRequest<unknown>(`/api/v1/factory/robot-result-archives?${query(metadata)}`, { method: "POST", body: file, signal, headers: { "Content-Type": "text/csv", "Idempotency-Key": key } });
