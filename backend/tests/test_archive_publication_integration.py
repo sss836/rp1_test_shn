@@ -10,7 +10,7 @@ from test_archives import archive_payload
 from test_archives_integration import RAW, classify, create, headers, submit, upload, verify
 from test_hmi_presence_integration import environment, heartbeat_payload, signed_in
 from test_setup_integration import post
-from test_submissions_integration import context, review
+from test_submissions_integration import context, grant, review
 
 pytestmark = [pytest.mark.integration, pytest.mark.skipif(not os.environ.get("HMI_TEST_ADMIN_URL"), reason="disposable database required")]
 CONTEXT_KEYS = ("campaign_id", "cycle_id", "segment_id", "asset_id", "configuration_id", "test_case_version_id", "station_id")
@@ -53,6 +53,83 @@ def test_old_summary_route_requires_archive_and_never_allows_measurement_replace
         result = author.get(f"/api/v1/executions/{approved.json()['data']['execution_id']}").json()["data"]["result"]
         assert result["source_status"] == "passed" and result["outcome"] == "INCONCLUSIVE"
         assert result["executor_display"] == "Synthetic actual tester"
+
+
+def test_admin_can_delegate_research_archive_submission_without_changing_owner_or_result(environment):
+    engine, users = environment
+    with (
+        signed_in(users["admin"]) as admin,
+        signed_in(users["first"]) as owner,
+        signed_in(users["second"]) as other_executor,
+    ):
+        ctx = context(admin)
+        grant(admin, engine, users["first"], ctx["campaign_id"])
+        item = upload(owner, create(owner, archive_payload(context=planned(ctx), raw=RAW)))
+        assert submit(admin, item).status_code == 422
+        checked = verify(owner, item, ctx["station_id"], "failed")
+        assert checked.status_code == 200, checked.text
+        item = checked.json()["data"]
+        assert submit(other_executor, item).status_code == 403
+
+        key = uuid4().hex
+        sent = submit(admin, item, key=key)
+        assert sent.status_code == 200, sent.text
+        pending = sent.json()["data"]
+        submission_id = pending["submission_id"]
+        assert pending["submission_status"] == "PENDING" and pending["execution_id"] is None
+        assert pending["owner_name"] == item["owner_name"] and pending["is_owner"] is False
+        assert pending["current_verification"]["verdict"] == "failed"
+        replay = submit(admin, item, key=key)
+        assert replay.status_code == 200, replay.text
+        assert replay.json()["data"]["submission_id"] == submission_id
+        assert submit(admin, item, expected=1, key=key).status_code == 409
+        assert submit(admin, item).status_code == 409
+
+        route = f"/api/v1/submissions/{submission_id}"
+        detail = admin.get(route).json()["data"]
+        assert detail["submitter"] == users["first"]
+        assert detail["revisions"][0]["submitted_by"] == users["admin"]
+        frozen = detail["revisions"][0]["summary"]
+        assert frozen["evidence_sha256"] == item["sha256"]
+        assert review(admin, detail, "REJECTED").status_code == 200
+        generic = admin.post("/api/v1/submissions", json={
+            "summary": frozen, "expected_revision": 1, "reason": "Synthetic generic submission",
+        }, headers=headers())
+        assert generic.status_code == 403, generic.text
+
+        for revision, client in ((1, owner), (2, admin)):
+            sent = submit(client, item, expected=revision)
+            assert sent.status_code == 200, sent.text
+            pending = sent.json()["data"]
+            assert pending["submission_id"] == submission_id
+            assert pending["submission_revision"] == revision + 1
+            assert pending["submission_status"] == "PENDING"
+            if revision == 1:
+                assert review(admin, {"id": submission_id, "revision": 2}, "REJECTED").status_code == 200
+
+        with engine.connect() as database:
+            rows = database.execute(text("""
+                SELECT submitter.username, original_owner.username, auditor.username
+                FROM integration.data_submission s
+                JOIN integration.data_submission_revision r ON r.submission_id=s.id
+                JOIN iam.app_user submitter ON submitter.id=r.submitter_id
+                JOIN iam.app_user original_owner ON original_owner.id=s.submitter_id
+                JOIN audit.change_log log ON log.schema_name='integration'
+                    AND log.table_name='data_submission_revision' AND log.operation='INSERT'
+                    AND log.after_data->>'submission_id'=s.id::text
+                    AND log.after_data->>'revision'=r.revision::text
+                JOIN iam.app_user auditor ON auditor.id=log.actor_user_id
+                WHERE s.public_id=:id ORDER BY r.revision
+            """), {"id": submission_id}).all()
+        assert rows == [
+            (users["admin"], users["first"], users["admin"]),
+            (users["first"], users["first"], users["first"]),
+            (users["admin"], users["first"], users["admin"]),
+        ]
+        approved = review(admin, {"id": submission_id, "revision": 3})
+        assert approved.status_code == 200, approved.text
+        result = admin.get(f"/api/v1/executions/{approved.json()['data']['execution_id']}").json()["data"]["result"]
+        assert result["outcome"] == "FAILED" and result["executor_display"] == "Synthetic actual tester"
 
 
 def test_uuid_ownership_reconnect_station_correction_aliases_and_late_heartbeat(environment):

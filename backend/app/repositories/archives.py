@@ -139,6 +139,15 @@ class ArchiveRepository:
             public_id = self.session.execute(text("SELECT integration.factory_submit(:id,CAST(:payload AS jsonb),:key)"),
                 {"id": current["id"], "payload": payload.model_dump_json(), "key": key}).scalar_one()
             return self.get(public_id, history=True)
+        if not current["is_owner"]:
+            public_id = self.session.execute(text("""
+                SELECT integration.submit_research_archive_as_admin(
+                    :id,:archive_revision,:submission_revision,:key,:reason
+                )
+            """), {"id": current["id"], "archive_revision": payload.expected_revision,
+                "submission_revision": payload.expected_submission_revision, "key": key,
+                "reason": payload.reason}).scalar_one()
+            return self.get(public_id, history=True)
         # Serialization also prevents verification/classification changing while
         # the existing approval function records its immutable revision snapshot.
         self.session.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(CAST(:uuid AS text),38))"), {"uuid": str(current["execution_uuid"])})
@@ -146,8 +155,6 @@ class ArchiveRepository:
         current = self.get(current["id"])
         if current["revision"]!=payload.expected_revision:
             raise ApiError(409,"archive_revision_conflict","核实或归类版本已变化，请刷新。")
-        if not current["is_owner"]:
-            raise ApiError(403,"archive_owner_required","请由原提交人送审；管理员可以代为补齐归类和核实。")
         # The database derives a frozen summary from acquisition evidence and
         # append-only historical declarations; unknown raw facts stay unknown.
         canonical = self.session.execute(text("SELECT integration.archive_summary(id) FROM integration.execution_archive WHERE public_id=:id"), {"id": current["id"]}).scalar_one()

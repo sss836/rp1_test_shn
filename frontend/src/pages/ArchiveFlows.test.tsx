@@ -3,11 +3,13 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { archivesApi, type Archive, type ArchiveContext, type ArchiveCurves, type ArchiveVerification } from "../archiveApi";
+import type { Role } from "../security";
 import { setupApi, type PlannedContext, type SetupOptions } from "../setupApi";
 import { ArchiveDetailPage } from "./ArchivesPage";
 import CurveAnalysisPage, { compatibleCatalog, configuredReferences } from "./CurveAnalysisPage";
 
-vi.mock("../auth", () => ({ useAuth: () => ({ session: { user: { role: "TEST_EXECUTOR" } } }) }));
+const auth = vi.hoisted(() => ({ role: "TEST_EXECUTOR" as Role }));
+vi.mock("../auth", () => ({ useAuth: () => ({ session: { user: { role: auth.role } } }) }));
 vi.mock("../components/TimeSeriesChart", () => ({ TimeSeriesChart: ({ series, onViewport, resolution }: { series: { id: string }[]; onViewport: (value: { start: number; end: number }) => void; resolution: string }) => <div><span>{resolution}</span><span data-testid="series-count">{series.length}</span><button type="button" onClick={() => onViewport({ start: 10, end: 20 })}>缩放到 10–20 秒</button></div> }));
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
@@ -23,6 +25,7 @@ const archive: Archive = {
 const options = { stations: [{ id: "station-1", code: "ST-1", name: "工位 A", station_type: "RIG" }], assets: [], configurations: [], parts: [], programs: [] } satisfies SetupOptions;
 function mount(node: React.ReactNode) { return render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>{node}</QueryClientProvider>); }
 beforeEach(() => {
+  auth.role = "TEST_EXECUTOR";
   vi.spyOn(archivesApi, "detail").mockResolvedValue(archive);
   vi.spyOn(setupApi, "options").mockResolvedValue(options);
   vi.spyOn(setupApi, "campaigns").mockResolvedValue([]);
@@ -146,6 +149,43 @@ function mockClassificationOptions() {
   vi.mocked(setupApi.campaigns).mockResolvedValue([{ id: "campaign-1", code: "PLAN-1", name: "计划", asset_kind: "MODULE", status: "ACTIVE", program_code: null, program_name: null, can_edit: true, asset_count: 1, case_count: 1, planned_start: null, planned_end: null }]);
   vi.spyOn(setupApi, "contexts").mockResolvedValue([{ id: "context-1", asset_id: "asset-1", asset_code: "ARM-1", case_code: "CASE-1", case_name: "负载测试", version: "v1", planned_runs: 1, status: "PLANNED", context: plannedContext } as PlannedContext]);
 }
+
+it.each([
+  ["HMI", null, 0],
+  ["HISTORY", "REJECTED", 2],
+] as const)("lets a system admin submit another user's %s research archive", async (origin, status, submissionRevision) => {
+  auth.role = "SYSTEM_ADMIN";
+  mockClassificationOptions();
+  let current: Archive = { ...archive, is_owner: false, origin, submission_status: status,
+    submission_revision: submissionRevision || null, classification_state: "CLASSIFIED",
+    classification: { ...plannedContext, station_id: verification.station_id, revision: 2 }, current_verification: verification };
+  vi.mocked(archivesApi.detail).mockImplementation(async () => current);
+  const submit = vi.spyOn(archivesApi, "submit").mockImplementation(async () => {
+    current = { ...current, submission_status: "PENDING", submission_revision: submissionRevision + 1 };
+    return current;
+  });
+  mount(<ArchiveDetailPage id={archive.id} navigate={vi.fn()} />);
+  fireEvent.change(await screen.findByLabelText("提交说明"), { target: { value: "管理员核实后代送审" } });
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "送审" });
+  expect(button.disabled).toBe(false);
+  fireEvent.click(button);
+  await waitFor(() => expect(submit).toHaveBeenCalledWith(archive.id, {
+    expected_revision: archive.revision, expected_submission_revision: submissionRevision, reason: "管理员核实后代送审",
+  }, expect.any(String)));
+  await screen.findByText("待审核");
+  expect(screen.queryByRole("button", { name: "送审" })).toBeNull();
+});
+
+it("keeps another user's factory archive restricted to owner submission", async () => {
+  auth.role = "SYSTEM_ADMIN";
+  mockClassificationOptions();
+  vi.mocked(archivesApi.detail).mockResolvedValue({ ...archive, data_domain: "FACTORY", serial_number: "SN-1",
+    bench_id: verification.station_code, is_owner: false, classification_state: "CLASSIFIED",
+    classification: { ...plannedContext, station_id: verification.station_id, revision: 2 }, current_verification: verification });
+  mount(<ArchiveDetailPage id={archive.id} navigate={vi.fn()} />);
+  fireEvent.change(await screen.findByLabelText("提交说明"), { target: { value: "尝试代送审" } });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "送审" }).disabled).toBe(true);
+});
 
 it("classifies OTHER using verified station B while retaining the planned station A context and permits submission", async () => {
   mockClassificationOptions();

@@ -42,6 +42,17 @@ it("lets the submitter review their own pending summary", async () => {
   expect(screen.queryByText(/禁止自审/)).toBeNull();
 });
 
+it("shows the admin who submitted a revision alongside the original submitter", async () => {
+  const item = renderQueue({ archive_id: "archive-1" });
+  const original = item.revisions![0];
+  original.submitted_by = "operator";
+  item.revisions!.push({ ...original, revision: 2, submitted_by: "admin" });
+  fireEvent.click(await screen.findByRole("button", { name: /PLAN-1/ }));
+  expect(await screen.findByText("提交员（operator）")).toBeTruthy();
+  expect(await screen.findByText("管理员代送审：admin")).toBeTruthy();
+  expect(screen.queryByText("管理员代送审：operator")).toBeNull();
+});
+
 it("keeps rejected measured facts read-only and routes resubmission through archive verification", async () => {
   identity.role = "TEST_EXECUTOR";
   const submit = vi.spyOn(submissionsApi, "submit");

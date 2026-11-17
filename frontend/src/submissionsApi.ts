@@ -16,7 +16,7 @@ export type Submission = {
   archive_id?: string | null; archive_code?: string | null;
   asset_code?: string; asset_name?: string; case_code?: string; case_name?: string;
   test_case_version?: string; station_code?: string; configuration_fingerprint?: string;
-  revisions?: { revision: number; summary: TestSummary; submission_reason: string; submitted_at: string;
+  revisions?: { revision: number; summary: TestSummary; submission_reason: string; submitted_at: string; submitted_by?: string | null;
     decision: SubmissionState | null; review_reason: string | null; reviewed_at: string | null; reviewer: string | null;
     verification?: ArchiveVerification | null; analysis?: Record<string, unknown> | null }[];
 };

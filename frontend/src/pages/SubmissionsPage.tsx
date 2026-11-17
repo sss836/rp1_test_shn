@@ -68,7 +68,13 @@ function DecisionForm({ item, navigate, navigateArchive }: { item: Submission; n
     {notice && <p role="status">{notice}</p>}
     {error != null && <ErrorState error={error} retry={() => void cache.invalidateQueries({ queryKey: ["submissions"] })} />}
     <h3>提交与审批历史</h3>
-    {item.revisions!.map((version) => <article key={version.revision}><strong>第 {version.revision} 版 · {version.decision ? submissionLabels[version.decision] : "待审核"}</strong><p>{formatDate(version.submitted_at)} · {version.submission_reason}</p><p>{version.reviewer ? `${version.reviewer} · ${formatDate(version.reviewed_at)} · ${version.review_reason}` : "尚无审核结果"}</p><details><summary>查看该版摘要</summary><pre>{JSON.stringify(version.summary, null, 2)}</pre></details></article>)}
+    {item.revisions!.map((version) => <article key={version.revision}>
+      <strong>第 {version.revision} 版 · {version.decision ? submissionLabels[version.decision] : "待审核"}</strong>
+      <p>{formatDate(version.submitted_at)} · {version.submission_reason}</p>
+      {version.submitted_by && version.submitted_by !== item.submitter && <p>管理员代送审：{version.submitted_by}</p>}
+      <p>{version.reviewer ? `${version.reviewer} · ${formatDate(version.reviewed_at)} · ${version.review_reason}` : "尚无审核结果"}</p>
+      <details><summary>查看该版摘要</summary><pre>{JSON.stringify(version.summary, null, 2)}</pre></details>
+    </article>)}
   </>;
 }
 

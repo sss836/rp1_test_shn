@@ -174,25 +174,29 @@ export function ArchiveDetailPage({ id, navigate }: { id: string; navigate: Navi
   const [notice, setNotice] = useState("");
   const receipt = useRef({ signature: "", key: "" });
   async function saved() { await Promise.all([cache.invalidateQueries({ queryKey: ["archives"] }), cache.invalidateQueries({ queryKey: ["factory-statistics"] })]); }
-  async function submit() {
-    const item = query.data; if (!item || busy) return;
-    const payload = { expected_revision: item.revision, expected_submission_revision: item.submission_revision ?? 0, reason: reason.trim() };
-    const signature = JSON.stringify(payload); if (receipt.current.signature !== signature) receipt.current = { signature, key: crypto.randomUUID() };
-    setBusy(true); setError(null); setNotice("");
-    try { await archivesApi.submit(id, payload, receipt.current.key); setNotice(item.data_domain === "FACTORY" ? "工厂记录已送审。具有审批权限的账号可在本详情页审核。" : "已送审。请在测试数据审批页面核对并审核。"); await saved(); await cache.invalidateQueries({ queryKey: ["submissions"] }); } catch (failure) { setError(failure); } finally { setBusy(false); }
-  }
   if (query.isLoading) return <LoadingState label="正在加载归档记录" />;
   if (query.error || !query.data) return <ErrorState error={query.error} retry={() => void query.refetch()} />;
   const item = query.data;
   const factory = item.data_domain === "FACTORY";
   const research = item.data_domain === "RESEARCH";
   const editable = item.can_edit && item.submission_status !== "APPROVED" && item.submission_status !== "PENDING";
+  const canSubmitForArchive = item.is_owner || (research && session?.user.role === "SYSTEM_ADMIN");
   const compactHistory = research && item.origin === "HISTORY" && item.is_owner;
   const classificationStationMismatch = Boolean(item.current_verification && item.classification && item.current_verification.station_id !== item.classification.station_id);
   const factoryStationCode = item.current_verification?.station_code ?? item.verified_station_code;
   const factoryStationMismatch = factory && Boolean(item.bench_id && factoryStationCode && item.bench_id !== factoryStationCode);
   const missingHistoricalInfo = item.origin === "HISTORY" && missingArchiveSubmissionInfo(item).length > 0;
-  const canSubmit = !factoryStationMismatch && !missingHistoricalInfo && editable && item.is_owner && item.processing_state === "READY" && item.upload_state === "COMPLETE" && (factory ? Boolean(item.serial_number && item.bench_id) : research) && item.classification_state === "CLASSIFIED" && Boolean(item.current_verification) && !classificationStationMismatch;
+  const canSubmit = !factoryStationMismatch && !missingHistoricalInfo && editable && canSubmitForArchive
+    && item.processing_state === "READY" && item.upload_state === "COMPLETE"
+    && (factory ? Boolean(item.serial_number && item.bench_id) : research)
+    && item.classification_state === "CLASSIFIED" && Boolean(item.current_verification) && !classificationStationMismatch;
+  async function submit() {
+    if (!canSubmit || !reason.trim() || busy) return;
+    const payload = { expected_revision: item.revision, expected_submission_revision: item.submission_revision ?? 0, reason: reason.trim() };
+    const signature = JSON.stringify({ id: item.id, ...payload }); if (receipt.current.signature !== signature) receipt.current = { signature, key: crypto.randomUUID() };
+    setBusy(true); setError(null); setNotice("");
+    try { await archivesApi.submit(id, payload, receipt.current.key); setNotice(factory ? "工厂记录已送审。具有审批权限的账号可在本详情页审核。" : "已送审。请在测试数据审批页面核对并审核。"); await saved(); await cache.invalidateQueries({ queryKey: ["submissions"] }); } catch (failure) { setError(failure); } finally { setBusy(false); }
+  }
   return <div className="archives-page"><button type="button" className="back-button" onClick={() => navigate(factory ? "factory" : "archives", undefined, archiveDomain(item))}><ArrowLeft aria-hidden="true" />返回数据归档</button><PageTitle eyebrow="TEST ARCHIVE" title={archiveTitle(item)} description={`${item.test_name} · ${item.actual_object} · ${archiveStation(item)}`} trailing={<button type="button" disabled={item.processing_state !== "READY"} onClick={() => navigate("curves", item.id, archiveDomain(item))}><ChartNoAxesCombined aria-hidden="true" />详细曲线</button>} /><ArchiveStatus item={item} />
     <p className="archive-scope-note">业务分区：{dataDomainLabels[archiveDomain(item)]} · 依据：{item.data_domain_source ? dataDomainSourceLabels[item.data_domain_source] : "未返回分区依据"} · SN：{item.serial_number ?? "未记录"} · 台架：{item.bench_id ?? "未记录"}</p>
     {editable && <DomainClassificationForm key={`domain:${item.revision}`} item={item} onSaved={saved} />}
@@ -205,7 +209,7 @@ export function ArchiveDetailPage({ id, navigate }: { id: string; navigate: Navi
     {editable && (research || factory) && !compactHistory && <ClassificationForm key={`classify:${item.revision}`} item={item} onSaved={saved} />}
     {editable && factoryStationMismatch && <p role="status" className="archive-muted">本次台架 {item.bench_id} 与核实工位 {factoryStationCode} 不一致，请按真实记录修正分区证据或重新核实工位后送审。</p>}
     {editable && (research || factory) && !compactHistory && classificationStationMismatch && <p role="status" className="archive-muted">核实工位与当前归类版本不同，请追加正式归属修正后重新送审。</p>}
-    {editable && !compactHistory && <Panel title={item.submission_status === "REJECTED" ? "核实后重新送审" : "提交正式审批"} description={factory ? "工厂记录按真实 SN、台架和工位独立送审。补齐正式用例、执行上下文并核实批准后进入工厂正式统计。" : "归档、核实与正式归属齐全后可送审。审批通过后进入研发正式查询。"}><div className="archive-submit-row"><label>提交说明<input maxLength={300} value={reason} onChange={(event) => setReason(event.target.value)} /></label><button type="button" disabled={!canSubmit || !reason.trim() || busy} onClick={() => void submit()}><FileCheck2 aria-hidden="true" />{busy ? "正在送审…" : "送审"}</button></div>{!canSubmit && <p className="archive-muted">{missingHistoricalInfo ? "请保存核实信息；未自动识别的时间、运行时长及完成循环和异常次数需填写完整后送审。" : !item.is_owner ? "管理员可以补齐核实与归类，请由原提交人送审。" : factory ? "请完成原始文件归档校验、人工核实、工厂身份信息及正式用例关联。OTHER 可先查看曲线，不能直接进入正式统计。" : !research ? "请先按真实证据补充业务分区，再完成对应分区的送审信息。" : "请完成文件归档解析、人工核实及正式用例归类。"}</p>}{error != null && <ErrorState error={error} retry={() => void query.refetch()} />}</Panel>}
+    {editable && !compactHistory && <Panel title={item.submission_status === "REJECTED" ? "核实后重新送审" : "提交正式审批"} description={factory ? "工厂记录按真实 SN、台架和工位独立送审。补齐正式用例、执行上下文并核实批准后进入工厂正式统计。" : "归档、核实与正式归属齐全后可送审。审批通过后进入研发正式查询。"}><div className="archive-submit-row"><label>提交说明<input maxLength={300} value={reason} onChange={(event) => setReason(event.target.value)} /></label><button type="button" disabled={!canSubmit || !reason.trim() || busy} onClick={() => void submit()}><FileCheck2 aria-hidden="true" />{busy ? "正在送审…" : "送审"}</button></div>{!canSubmit && <p className="archive-muted">{missingHistoricalInfo ? "请保存核实信息；未自动识别的时间、运行时长及完成循环和异常次数需填写完整后送审。" : !canSubmitForArchive ? "请由原归档人送审。" : factory ? "请完成原始文件归档校验、人工核实、工厂身份信息及正式用例关联。OTHER 可先查看曲线，不能直接进入正式统计。" : !research ? "请先按真实证据补充业务分区，再完成对应分区的送审信息。" : "请完成文件归档解析、人工核实及正式用例归类。"}</p>}{error != null && <ErrorState error={error} retry={() => void query.refetch()} />}</Panel>}
     {factory && item.submission_status === "PENDING" && item.can_review === true && <FactoryReview key={`review:${item.submission_revision}`} item={item} onSaved={saved} />}
     {factory && item.submission_status === "PENDING" && item.can_review !== true && <p className="archive-scope-note">工厂记录待审核，当前账号没有本记录的审批权限。</p>}
     {!factory && item.submission_id && session?.user.role !== "VIEWER" && <button type="button" className="link-button" onClick={() => navigate("submissions")}>查看测试数据审批</button>}{item.execution_id && session?.user.role !== "FACTORY_REVIEWER" && <button type="button" className="link-button" onClick={() => navigate("execution", item.execution_id!)}>查看正式执行：{item.execution_code}</button>}

@@ -50,11 +50,12 @@ class SubmissionRepository:
         if row is None:
             raise ApiError(404, "not_found", "提交不存在或无权查看。")
         revisions = self.session.execute(text("""
-            SELECT v.revision,v.payload AS summary,v.reason AS submission_reason,v.submitted_at,
+            SELECT v.revision,v.payload AS summary,v.reason AS submission_reason,v.submitted_at,actor.username AS submitted_by,
                    r.decision,r.reason AS review_reason,r.reviewed_at,u.username AS reviewer,
                    av.payload AS verification,ar.manifest AS analysis
             FROM integration.data_submission_revision v
             JOIN integration.data_submission s ON s.id=v.submission_id
+            LEFT JOIN LATERAL integration.submission_person(v.submitter_id) actor ON true
             LEFT JOIN integration.data_submission_review r ON r.submission_id=v.submission_id AND r.revision=v.revision
             LEFT JOIN LATERAL integration.submission_person(r.reviewer_id) u ON true
             LEFT JOIN integration.archive_submission snap ON snap.submission_id=v.submission_id AND snap.submission_revision=v.revision
