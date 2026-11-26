@@ -49,6 +49,7 @@ it("synchronizes any panel zoom and keeps that range through metric and joint ch
   await waitFor(() => expect(screen.getAllByLabelText(/ range$/).every((node) => node.textContent === '{"start":10,"end":20}')).toBe(true));
   change("panel-3 参数", "temp_c\u0000°C");
   await waitFor(() => expect(archivesApi.curves).toHaveBeenCalledWith("base", expect.objectContaining({ metrics: "j1_temp_c", start: 10, end: 20 }), expect.any(AbortSignal)));
+  fireEvent.click(within(screen.getByLabelText("panel-3 参数").closest("article")!).getByRole("button", { name: /选择关节/ }));
   fireEvent.click(screen.getByLabelText("panel-3 关节 j2"));
   await waitFor(() => expect(workspaceApi.statistics).toHaveBeenCalledWith("base", expect.objectContaining({ metrics: "j1_temp_c,j2_temp_c", start: 10, end: 20 }), expect.any(AbortSignal)));
 });
@@ -61,6 +62,45 @@ it("uses identical raw filters for table pages and CSV and keeps missing values 
   await waitFor(() => expect((panel.getByRole("button", { name: "下载区间原始 CSV" }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(panel.getByRole("button", { name: "下载区间原始 CSV" }));
   await panel.findByRole("alert"); expect(workspaceApi.exportCsv).toHaveBeenCalledWith("base", { metrics: "j1_torque_nm", start: 10, end: 20 }, expect.any(AbortSignal));
+});
+it("changes the joint in every chart, then allows one panel to compare joints independently", async () => {
+  mount(); await ready();
+  fireEvent.click(screen.getByRole("button", { name: "模拟缩放 力矩" }));
+  change("各图关节", "j2");
+  await waitFor(() => {
+    for (const metric of ["实际位置 / 目标", "跟踪误差", "力矩", "温度"]) {
+      const plot = JSON.parse(screen.getByLabelText(metric + " series").textContent!) as PlotSeries[];
+      expect(plot.length).toBeGreaterThan(0);
+      expect(plot.every((entry) => entry.id.startsWith("base:j2_") && entry.legendName?.startsWith("j2"))).toBe(true);
+      expect(screen.getByLabelText(metric + " range").textContent).toBe('{"start":10,"end":20}');
+    }
+  });
+  const torque = within(screen.getByRole("article", { name: "力矩面板" }));
+  fireEvent.click(torque.getByRole("button", { name: /选择关节/ }));
+  fireEvent.click(torque.getByRole("checkbox", { name: "panel-3 关节 j1" }));
+  expect((screen.getByLabelText("各图关节") as HTMLSelectElement).value).toBe("");
+  await waitFor(() => expect(torque.getByLabelText("力矩 series").textContent).toContain("base:j1_torque_nm"));
+  expect(screen.getByLabelText("温度 series").textContent).not.toContain("base:j1_temp_c");
+  fireEvent.click(torque.getByRole("checkbox", { name: "panel-3 关节 j1" }));
+  fireEvent.click(torque.getByRole("checkbox", { name: "panel-3 关节 j2" }));
+  expect(torque.getByText("请选择关节")).toBeTruthy();
+  change("各图关节", "j1");
+  await waitFor(() => expect(torque.getByLabelText("力矩 series").textContent).toContain("base:j1_torque_nm"));
+});
+it("shows a missing joint explicitly instead of reusing a different joint's curve", async () => {
+  const item = archive();
+  item.manifest!.catalog = catalog.filter((column) => column.key !== "j2_temp_c");
+  vi.mocked(archivesApi.detail).mockResolvedValue(item);
+  mount(); await ready();
+  change("各图关节", "j2");
+  const temperature = within(screen.getByRole("article", { name: "温度面板" }));
+  expect(temperature.getByText("当前选择未提供此参数")).toBeTruthy();
+  expect(temperature.queryByLabelText("温度 series")).toBeNull();
+  fireEvent.click(temperature.getByRole("button", { name: /选择关节/ }));
+  expect(temperature.getByText("j2（未提供此参数）")).toBeTruthy();
+  fireEvent.click(temperature.getByRole("checkbox", { name: "panel-4 关节 j2" }));
+  fireEvent.click(temperature.getByRole("checkbox", { name: "panel-4 关节 j1" }));
+  await waitFor(() => expect(temperature.getByLabelText("温度 series").textContent).toContain("base:j1_temp_c"));
 });
 it("saves only browser configuration and restores unchecked execution selection", async () => {
   mount(); await ready(); await addOther();

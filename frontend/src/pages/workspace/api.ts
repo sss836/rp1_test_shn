@@ -1,5 +1,7 @@
 import { apiRequest, ApiError } from "../../client";
 import type { ArchiveCatalogItem } from "../../archiveApi";
+import { withCurveSlot } from "../../curveRequests";
+
 export type RawFilters = { metrics: string; start: number; end: number; stage?: string; cycle?: string };
 export type ExactStatistic = ArchiveCatalogItem & { count: number; missing: number; min: number | null; max: number | null; mean: number | null; rms: number | null; first: number | null; last: number | null };
 type RawIdentity = { archive_id: string; execution_uuid: string; archive_code: string; range: { start: number; end: number }; time_range: { start: number; end: number }; catalog: ArchiveCatalogItem[]; resolution: "raw"; total_rows: number };
@@ -11,9 +13,9 @@ function endpoint(id: string, action: string, filters: RawFilters & { offset?: n
   return `/api/v1/archives/${encodeURIComponent(id)}/${action}?${params}`;
 }
 export const workspaceApi = {
-  statistics: (id: string, filters: RawFilters, signal?: AbortSignal) => apiRequest<StatisticsResponse>(endpoint(id, "statistics", filters), { signal }),
-  samples: (id: string, filters: RawFilters & { offset?: number; limit?: number }, signal?: AbortSignal) => apiRequest<SamplesResponse>(endpoint(id, "samples", filters), { signal }),
-  exportCsv: async (id: string, filters: RawFilters, signal?: AbortSignal) => {
+  statistics: (id: string, filters: RawFilters, signal?: AbortSignal) => withCurveSlot(signal, () => apiRequest<StatisticsResponse>(endpoint(id, "statistics", filters), { signal })),
+  samples: (id: string, filters: RawFilters & { offset?: number; limit?: number }, signal?: AbortSignal) => withCurveSlot(signal, () => apiRequest<SamplesResponse>(endpoint(id, "samples", filters), { signal })),
+  exportCsv: (id: string, filters: RawFilters, signal?: AbortSignal) => withCurveSlot(signal, async () => {
     const headers = new Headers({ "X-Request-Id": crypto.randomUUID() });
     const devUser = import.meta.env.DEV ? import.meta.env.VITE_DEV_USER_PUBLIC_ID?.trim() : "";
     if (devUser) headers.set("X-User-Public-Id", devUser);
@@ -24,7 +26,7 @@ export const workspaceApi = {
     }
     if (!response.headers.get("content-type")?.includes("text/csv")) throw new Error("服务未返回 CSV，请重新登录后重试。");
     return response.blob();
-  }
+  })
 };
 export function downloadBlob(blob: Blob, filename: string) {
   const url = URL.createObjectURL(blob);

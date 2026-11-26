@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { ShowcaseViewer } from "./pages/ShowcasePage";
 import App from "./App";
+import { retryRead } from "./curveRequests";
 import { AuthProvider } from "./auth";
 import { AppErrorBoundary } from "./components/AppErrorBoundary";
 import "./styles.css";
@@ -11,7 +12,7 @@ import "./archiveLayout.css";
 
 const queryClient = new QueryClient({
   defaultOptions: {
-    queries: { staleTime: 15_000, retry: 1, refetchOnWindowFocus: false }
+    queries: { staleTime: 15_000, retry: retryRead, refetchOnWindowFocus: false }
   }
 });
 

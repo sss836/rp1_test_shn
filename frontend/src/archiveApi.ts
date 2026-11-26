@@ -1,4 +1,5 @@
 import { apiRequest } from "./client";
+import { withCurveSlot } from "./curveRequests";
 
 export type ArchiveDataDomain = "RESEARCH" | "FACTORY" | "UNCLASSIFIED";
 export type ArchiveDomainSource = "EXPLICIT" | "HISTORICAL_BENCH" | "NO_EVIDENCE" | "CORRECTION";
@@ -53,7 +54,7 @@ export const archivesApi = {
   detail: (id: string, signal?: AbortSignal) => apiRequest<Archive>(`/api/v1/archives/${encodeURIComponent(id)}`, { signal }),
   analyses: (id: string, signal?: AbortSignal) => apiRequest<{ items: ArchiveAnalysis[]; original_analysis: Record<string, unknown> }>(`/api/v1/archives/${encodeURIComponent(id)}/analyses`, { signal }),
   analyze: (id: string, payload: { test_case_version_id: string; reason: string }, key: string) => apiRequest<ArchiveAnalysis>(`/api/v1/archives/${encodeURIComponent(id)}/analyses`, { method: "POST", headers: { "Idempotency-Key": key, "X-Change-Reason": payload.reason }, body: JSON.stringify(payload) }),
-  curves: (id: string, filters: { metrics: string; subjects?: string; start?: number; end?: number; max_points?: number; stage?: string; cycle?: string }, signal?: AbortSignal) => apiRequest<ArchiveCurves>(`/api/v1/archives/${encodeURIComponent(id)}/curves?${queryString(filters)}`, { signal }),
+  curves: (id: string, filters: { metrics: string; subjects?: string; start?: number; end?: number; max_points?: number; stage?: string; cycle?: string }, signal?: AbortSignal) => withCurveSlot(signal, () => apiRequest<ArchiveCurves>(`/api/v1/archives/${encodeURIComponent(id)}/curves?${queryString(filters)}`, { signal })),
   verify: (id: string, payload: { expected_revision: number; tester: string; station_id: string; verdict: ArchiveVerdict; notes: string; discrepancy_reason: string; reason: string; declared_started_at?: string; declared_ended_at?: string; declared_active_seconds?: number; declared_completed_cycles?: number; declared_exception_count?: number }, key: string) => mutate(id, "verification", payload, payload.reason, key),
   intakeSubmit: (id: string, payload: ArchiveIntakeSubmit, key: string) => mutate(id, "verify-and-submit", payload, "历史CSV补录送审", key),
   classify: (id: string, payload: { expected_revision: number; context: ArchiveContext; reason: string }, key: string) => mutate(id, "classification", payload, payload.reason, key),
