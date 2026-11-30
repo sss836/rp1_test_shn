@@ -93,7 +93,7 @@ function RecordTask({ record, navigate }: { record: FactoryReceipt; navigate: Na
 
 export function FactoryMonitor({ navigate }: { navigate: Navigate }) {
   const { session } = useAuth();
-  const allowed = ["SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"].includes(session?.user.role ?? "");
+  const allowed = ["SYSTEM_ADMIN", "FACTORY_REVIEWER", "FACTORY_VIEWER"].includes(session?.user.role ?? "");
   const [cursor, setCursor] = useState<string | null>(null);
   const [before, setBefore] = useState<number | null>(null);
   const [automatic, setAutomatic] = useState(true);

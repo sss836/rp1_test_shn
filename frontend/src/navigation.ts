@@ -1,6 +1,12 @@
 import type { ArchiveDataDomain } from "./archiveApi";
 import type { AssetKind, TargetPartCode } from "./types";
 
+export const outgoingViews = ["outgoing", "outgoing-units", "outgoing-catalog", "outgoing-results"] as const;
+export type OutgoingView = typeof outgoingViews[number];
+export function isOutgoingView(view: View): view is OutgoingView {
+  return outgoingViews.some(item => item === view);
+}
+
 export type View =
   | "catalog"
   | "planning"
@@ -13,6 +19,7 @@ export type View =
   | "benches"
   | "submissions"
   | "archives"
+  | OutgoingView
   | "factory"
   | "import"
   | "archive"
@@ -47,6 +54,7 @@ const views = new Set<View>([
   "benches",
   "submissions",
   "archives",
+  ...outgoingViews,
   "factory",
   "import",
   "archive",
@@ -119,4 +127,4 @@ export function isShowcaseValue(value: string | null | undefined) {
   return Boolean(value && /^(SHOWCASE|DEMO)-/.test(value));
 }
 
-export function productSection(state: LocationState){return state.section ?? (state.view==="factory"||state.domain==="FACTORY"?"production":"test");}
+export function productSection(state: LocationState){return state.section ?? (isOutgoingView(state.view)||state.view==="factory"||state.domain==="FACTORY"?"production":"test");}

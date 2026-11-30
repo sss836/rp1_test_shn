@@ -2,11 +2,12 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type { Role } from "./security";
 import App from "./App";
 import { factoryApi } from "./factoryApi";
 import { archivesApi, type Archive } from "./archiveApi";
 
-const auth = vi.hoisted(() => ({ user: { id: "reader-a", username: "reader", display_name: "测试用户", role: "TEST_EXECUTOR" as "TEST_EXECUTOR" | "VIEWER" | "FACTORY_REVIEWER", must_change_password: false } }));
+const auth = vi.hoisted(() => ({ user: { id: "reader-a", username: "reader", display_name: "测试用户", role: "TEST_EXECUTOR" as Role, must_change_password: false } }));
 vi.mock("./auth", () => ({ useAuth: () => ({ status: "authenticated", session: { user: auth.user }, logout: vi.fn() }) }));
 vi.mock("./pages/HomePage", () => ({ HomePage: () => <h1>总控测试替身</h1> }));
 // The whole-machine overview and upload/review workflows have their own business suites.
@@ -28,12 +29,16 @@ const ready: Archive = {
   submission_id: null, submission_revision: null, submission_status: null, execution_id: null, created_at: "2026-10-16T00:00:00Z"
 };
 let cache: QueryClient;
-function mount(search = "?view=curves&kind=whole") {
+function mount(search = "?view=curves&kind=whole", workspace = "研发端") {
   window.history.replaceState({}, "", search);
   cache = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
-  return render(<QueryClientProvider client={cache}><App /></QueryClientProvider>);
+  const rendered = render(<QueryClientProvider client={cache}><App /></QueryClientProvider>);
+  const target = screen.getByRole("button", { name: workspace }) as HTMLButtonElement;
+  expect(target.disabled).toBe(false);
+  fireEvent.click(target);
+  return rendered;
 }
-function nav() { return within(screen.getByRole("navigation", { name: "主要页面" })); }
+function nav() { return within(screen.getByRole("navigation", { name: /主要页面|工厂端导航/ })); }
 function expectActive(label: string) {
   const active = nav().getAllByRole("button").filter((button) => button.getAttribute("aria-current") === "page");
   expect(active).toHaveLength(1);
@@ -148,6 +153,7 @@ it("isolates cached archive lists by authenticated user and keeps VIEWER permiss
   auth.user = { ...auth.user, id: "reader-b", role: "VIEWER" };
   vi.mocked(archivesApi.list).mockResolvedValue({ items: [], next_cursor: null });
   view.rerender(<QueryClientProvider client={cache}><App /></QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name:"研发端" }));
   expect(screen.queryByRole("button", { name: ready.archive_code })).toBeNull();
   await screen.findByRole("heading", { name: "暂无符合条件的归档" });
   expect(screen.getByText("显示你有计划权限的已批准记录。")).toBeTruthy();
@@ -158,13 +164,16 @@ it("isolates cached archive lists by authenticated user and keeps VIEWER permiss
 it("opens the factory view in the same platform and preserves its domain through curve navigation", async () => {
   vi.spyOn(archivesApi, "factoryStatistics").mockResolvedValue({ total_count: 4, pending_count: 2, approved_count: 1, passed_count: 1, failed_count: 0, blocked_count: 0, active_seconds: 60 });
   vi.mocked(archivesApi.list).mockResolvedValue({ items: [{ ...ready, data_domain: "FACTORY", serial_number: "000aZ", bench_id: "B-1" }], next_cursor: null });
-  mount("?view=factory&kind=whole");
+  auth.user.role = "SYSTEM_ADMIN";
+  mount("?view=factory&kind=whole", "工厂端");
   await screen.findByRole("heading", { name: "工厂测试" });
-  await screen.findByText("正式运行时长"); expectActive("工厂");
+  await screen.findByText("正式运行时长"); expectActive("工厂测试");
   expect(archivesApi.list).toHaveBeenCalledWith(expect.objectContaining({ data_domain: "FACTORY" }), expect.any(AbortSignal));
   fireEvent.click(within(screen.getByRole("main")).getByRole("button", { name: "查看 000aZ 曲线" }));
   await screen.findByTestId("curve-detail");
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("FACTORY");
+  fireEvent.click(screen.getByRole("button", {name:"切换工作端"}));
+  fireEvent.click(screen.getByRole("button", {name:"研发端"}));
   fireEvent.click(nav().getByRole("button",{name:"数据归档"}));
   await screen.findByRole("heading", { name: "研发数据归档" });
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("RESEARCH");
@@ -176,7 +185,7 @@ it("restores the original dashboard and navigation even for the removed showcase
   const labels = nav().getAllByRole("button").map(button => button.textContent);
   expect(labels).toContain("测试总控");
   expect(labels).toContain("测试目录");
-  expect(labels).toContain("工厂");
+  expect(labels).not.toContain("工厂测试");
   expect(labels).not.toContain("展示");
   expect(labels).not.toContain("测试");
   expect(document.querySelector(".workflow-subnav")).toBeNull();
@@ -184,18 +193,19 @@ it("restores the original dashboard and navigation even for the removed showcase
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it("enters factory upload with a fixed scope and returns to the original dashboard via the brand", async () => {
+it("enters factory upload with a fixed scope and returns to the research dashboard through workspace selection", async () => {
   vi.spyOn(archivesApi, "factoryStatistics").mockResolvedValue({ total_count: 0, pending_count: 0, approved_count: 0, passed_count: 0, failed_count: 0, blocked_count: 0, active_seconds: 0 });
-  mount("?view=home");
-  fireEvent.click(nav().getByRole("button", { name: "工厂" }));
+  auth.user.role = "SYSTEM_ADMIN";
+  mount("?view=factory", "工厂端");
   await screen.findByRole("heading", { name: "工厂测试" });
   expect(screen.queryByRole("navigation", { name: "数据业务分区" })).toBeNull();
-  expectActive("工厂");
+  expectActive("工厂测试");
   fireEvent.click(screen.getByRole("button", { name: "上传测试记录" }));
   expect((await screen.findByRole("heading", { name: "补录测试替身" })).dataset.domain).toBe("FACTORY");
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("FACTORY");
-  expectActive("工厂");
-  fireEvent.click(screen.getByRole("button", { name: "返回测试总控首页" }));
+  expectActive("工厂测试");
+  fireEvent.click(screen.getByRole("button", {name:"切换工作端"}));
+  fireEvent.click(screen.getByRole("button", {name:"研发端"}));
   await screen.findByRole("heading", { name: "总控测试替身" });
   expect(new URLSearchParams(window.location.search).get("domain")).toBe("RESEARCH");
   expect(new URLSearchParams(window.location.search).has("section")).toBe(false);
@@ -205,9 +215,10 @@ it("enters factory upload with a fixed scope and returns to the original dashboa
 it("restricts a factory reviewer to the factory console before any research page mounts", async () => {
   auth.user.role = "FACTORY_REVIEWER";
   vi.spyOn(archivesApi, "factoryStatistics").mockResolvedValue({ total_count: 0, pending_count: 0, approved_count: 0, passed_count: 0, failed_count: 0, blocked_count: 0, active_seconds: 0 });
-  mount("?view=home&domain=RESEARCH");
+  mount("?view=home&domain=RESEARCH", "工厂端");
+  fireEvent.click(nav().getByRole("button", {name:"工厂测试"}));
   await screen.findByRole("heading", { name: "工厂测试" });
-  expect(nav().getAllByRole("button").map(b => b.textContent)).toEqual(["工厂"]);
+  expect(nav().getAllByRole("button").map(b => b.textContent)).toEqual(["出厂总览","整机台账","出厂检验目录","测试结果与报告","工厂测试"]);
   expect(screen.queryByRole("heading", { name: "总控测试替身" })).toBeNull();
   expect(screen.queryByRole("button", { name: "上传测试记录" })).toBeNull();
   expect(screen.queryByRole("button", { name: "模块" })).toBeNull();
@@ -216,7 +227,8 @@ it("restricts a factory reviewer to the factory console before any research page
 
 it("carries both robot and source identity from the overview into the factory result filter", async () => {
   vi.spyOn(archivesApi, "factoryStatistics").mockResolvedValue({ total_count: 0, pending_count: 0, approved_count: 0, passed_count: 0, failed_count: 0, blocked_count: 0, active_seconds: 0 });
-  mount("?view=home&kind=whole");
+  auth.user.role = "FACTORY_REVIEWER";
+  mount("?view=home&kind=whole&domain=FACTORY", "工厂端");
   fireEvent.click(screen.getByRole("button", { name: "打开指定机器人记录" }));
   const target = await screen.findByTestId("robot-result-filter");
   expect(target.dataset.robot).toBe("same-robot");

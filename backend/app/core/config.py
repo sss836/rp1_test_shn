@@ -32,6 +32,9 @@ class Settings(BaseSettings):
         "http://localhost:5173",
         "http://localhost:8088",
     ]
+    mfg_reader_origin: str = "https://mfg-test.roboparty.com"
+    mfg_reader_credentials_file: str = ""
+    mfg_reader_ca_file: str = ""
     worker_poll_seconds: float = 1.0
     showcase_topics_json: str = "[]"
     archive_root: str = "/var/lib/rp1/archives"

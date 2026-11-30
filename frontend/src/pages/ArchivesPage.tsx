@@ -164,7 +164,7 @@ function ClassificationForm({ item, onSaved }: { item: Archive; onSaved: () => P
   </div>{stationMismatch && <p role="status" className="archive-muted">计划工位：{plannedStationLabel}；已核实实际工位：{actualStationLabel}。本次归类采用实际工位，请在归类说明中记录差异原因；原计划上下文保留。</p>}{campaigns.error && <ErrorState error={campaigns.error} retry={() => void campaigns.refetch()} />}{contexts.error && <ErrorState error={contexts.error} retry={() => void contexts.refetch()} />}<button type="submit" disabled={busy || !context || !reason.trim() || !item.current_verification}>{busy ? "正在归类…" : item.classification_state === "CLASSIFIED" ? "保存归属修正版本" : "保存正式归属"}</button>{!item.current_verification && <p className="archive-muted">请先保存核实记录。</p>}{error != null && <ErrorState error={error} retry={() => setError(null)} />}</form></Panel>;
 }
 
-export function ArchiveDetailPage({ id, navigate }: { id: string; navigate: Navigate }) {
+export function ArchiveDetailPage({ id, navigate, workspace }: { workspace?: "FACTORY" | "RESEARCH"; id: string; navigate: Navigate }) {
   const { session } = useAuth();
   const cache = useQueryClient();
   const query = useQuery({ queryKey: ["archives", "detail", id], queryFn: ({ signal }) => archivesApi.detail(id, signal), refetchInterval: (entry) => ["READY", "FAILED"].includes(entry.state.data?.processing_state ?? "") ? false : 5000 });
@@ -178,6 +178,7 @@ export function ArchiveDetailPage({ id, navigate }: { id: string; navigate: Navi
   if (query.error || !query.data) return <ErrorState error={query.error} retry={() => void query.refetch()} />;
   const item = query.data;
   const factory = item.data_domain === "FACTORY";
+  if (workspace && (workspace === "FACTORY") !== factory) return <EmptyState title="记录属于其他工作端" description="请从当前分区的归档列表选择记录。" />;
   const research = item.data_domain === "RESEARCH";
   const editable = item.can_edit && item.submission_status !== "APPROVED" && item.submission_status !== "PENDING";
   const canSubmitForArchive = item.is_owner || (research && session?.user.role === "SYSTEM_ADMIN");

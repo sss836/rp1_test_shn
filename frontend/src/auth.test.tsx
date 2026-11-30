@@ -26,6 +26,10 @@ function mount(strict = false) {
   const tree = <QueryClientProvider client={cache}><AuthProvider><Probe /></AuthProvider></QueryClientProvider>;
   return render(strict ? <StrictMode>{tree}</StrictMode> : tree);
 }
+async function enterResearchAccount() {
+  fireEvent.click(await screen.findByRole("button", { name: "研发端" }));
+  await screen.findByRole("heading", { name: "账户设置" });
+}
 function openMenu() { fireEvent.click(screen.getByRole("button", { name: /测试用户 A.*查看者/ })); }
 function defaultFetch() {
   const mock = vi.fn<(url: RequestInfo | URL, init?: RequestInit) => Promise<Response>>().mockImplementation(async (url) => {
@@ -56,7 +60,7 @@ it.each(["network", "503", "malformed-envelope", "malformed-session"])("keeps st
   // Probe publishes through a passive effect after the DOM commit.
   await waitFor(() => expect(latest.status).toBe("unavailable"));
   fireEvent.click(screen.getByRole("button", { name: "重试验证登录" }));
-  await screen.findByRole("heading", { name: "账户设置" });
+  await enterResearchAccount();
   await waitFor(() => expect(latest.session?.user.id).toBe("reader-a"));
   expect(latest.session?.expires_at).toBe(sessionA.expires_at);
   expect(cache.getQueryData(["previous-private-data"])).toBeUndefined();
@@ -76,7 +80,7 @@ it("clears identity and cached business data on an explicit expired-session 401"
 it.each(["network", "503"])("shows persistent, retryable logout failure after %s and only clears the UI on confirmed logout", async (kind) => {
   const fetchMock = defaultFetch();
   mount();
-  await screen.findByRole("heading", { name: "账户设置" });
+  await enterResearchAccount();
   cache.setQueryData(["previous-private-data"], "authenticated-cache");
   if (kind === "network") fetchMock.mockRejectedValueOnce(new TypeError("网络离线"));
   else fetchMock.mockResolvedValueOnce(failure(503, "unavailable", "服务暂时不可用"));
@@ -110,7 +114,7 @@ it("also keeps failed logout visible and retryable on the forced password-change
 it("does not restore a logged-out identity when an aborted me response arrives late", async () => {
   const fetchMock = defaultFetch();
   mount();
-  await screen.findByRole("heading", { name: "账户设置" });
+  await enterResearchAccount();
   const oldMe = deferred<Response>();
   fetchMock.mockImplementationOnce(() => oldMe.promise);
   let refresh!: Promise<void>;
@@ -128,7 +132,7 @@ it("does not restore a logged-out identity when an aborted me response arrives l
 it("does not clear the new identity when a previous identity's business request returns 401 late", async () => {
   const fetchMock = defaultFetch();
   mount();
-  await screen.findByRole("heading", { name: "账户设置" });
+  await enterResearchAccount();
   const oldRequest = deferred<Response>();
   fetchMock.mockImplementationOnce(() => oldRequest.promise);
   const pending = apiRequest("/api/v1/previous-user-data").catch((error: unknown) => error);
@@ -147,7 +151,7 @@ it("does not clear the new identity when a previous identity's business request 
 });
 
 it("ignores a canceled me 401 when a newer verification has already succeeded", async () => {
-  const fetchMock = defaultFetch(); mount(); await screen.findByRole("heading", { name: "账户设置" });
+  const fetchMock = defaultFetch(); mount(); await enterResearchAccount();
   const oldMe = deferred<Response>(); fetchMock.mockImplementationOnce(() => oldMe.promise);
   let oldRefresh!: Promise<void>;
   act(() => { oldRefresh = latest.refetchMe(); });
@@ -157,7 +161,7 @@ it("ignores a canceled me 401 when a newer verification has already succeeded", 
 });
 
 it("blocks overlapping login while logout is pending and accepts an already-invalid session as signed out", async () => {
-  const fetchMock = defaultFetch(); mount(); await screen.findByRole("heading", { name: "账户设置" });
+  const fetchMock = defaultFetch(); mount(); await enterResearchAccount();
   const closing = deferred<Response>(); fetchMock.mockImplementationOnce(() => closing.promise);
   let logout!: Promise<void>; act(() => { logout = latest.logout(); });
   await expect(latest.login("reader-b", "synthetic-password")).rejects.toThrow("正在处理认证请求");
@@ -167,7 +171,7 @@ it("blocks overlapping login while logout is pending and accepts an already-inva
 });
 
 it("does not treat a rejected current password as an invalid browser session", async () => {
-  const fetchMock = defaultFetch(); mount(); await screen.findByRole("heading", { name: "账户设置" });
+  const fetchMock = defaultFetch(); mount(); await enterResearchAccount();
   await waitFor(() => expect(latest.status).toBe("authenticated"));
   fetchMock.mockResolvedValueOnce(failure(401, "invalid_credentials", "当前密码错误"));
   await expect(latest.changePassword("wrong", "synthetic-new-password")).rejects.toMatchObject({ code: "invalid_credentials" });
@@ -178,7 +182,7 @@ it("handles StrictMode effect cleanup without accepting an abandoned startup res
   const first = deferred<Response>();
   defaultFetch().mockImplementationOnce(() => first.promise).mockResolvedValueOnce(ok(sessionB));
   mount(true);
-  await screen.findByRole("heading", { name: "账户设置" });
+  await enterResearchAccount();
   expect(latest.session?.user.id).toBe("reader-b");
   await act(async () => { first.resolve(ok(sessionA)); });
   expect(latest.session?.user.id).toBe("reader-b");

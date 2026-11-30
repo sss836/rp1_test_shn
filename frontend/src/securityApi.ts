@@ -10,7 +10,7 @@ import type {
   User
 } from "./security";
 
-const roles = new Set<Role>(["VIEWER", "TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_REVIEWER"]);
+const roles = new Set<Role>(["VIEWER", "TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_REVIEWER", "FACTORY_VIEWER"]);
 const principalKinds = new Set<User["kind"]>(["HUMAN", "SERVICE"]);
 const sessionTypes = new Set<Session["session_type"]>(["BROWSER", "DEVELOPMENT", "SERVICE_API"]);
 const assetKinds = new Set<CampaignAccess["asset_kind"]>(["WHOLE_MACHINE", "MODULE"]);
@@ -86,6 +86,8 @@ export const accessApi = {
 
 export const adminApi = {
   users: (signal?: AbortSignal) => apiRequest<User[]>("/api/v1/admin/users", { signal }),
+  changeRole: (id: string, expected_role: Role, role: Role, reason: string) =>
+    apiRequest<{ role: Role }>(`/api/v1/admin/users/${id}/role`, { method: "PUT", body: JSON.stringify({ expected_role, role, reason }) }),
   createUser: (input: {
     username: string;
     display_name: string;

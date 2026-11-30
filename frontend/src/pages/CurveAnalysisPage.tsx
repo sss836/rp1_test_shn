@@ -312,12 +312,13 @@ function AnalysisModes({ item, navigate }: { item: Archive; navigate: (view: "ar
   return single ? <Explorer item={item} navigate={navigate} initialViewport={timeContext?.viewport ?? null} initialAlignment={timeContext?.alignment ?? "elapsed"} onViewportChange={rememberTime} onWorkbench={() => setSingle(false)} /> : <CurveWorkbench item={item} navigate={navigate} initialViewport={timeContext?.viewport} initialAlignment={timeContext?.alignment} onViewportChange={rememberTime} onSingle={() => setSingle(true)} />;
 }
 
-export default function CurveAnalysisPage({ id, navigate }: { id: string; navigate: (view: "archive" | "curves", id: string) => void }) {
+export default function CurveAnalysisPage({ id, navigate, workspace }: { workspace?: "FACTORY" | "RESEARCH"; id: string; navigate: (view: "archive" | "curves", id: string) => void }) {
   const { session } = useAuth();
   const userId = session?.user.id ?? "session";
   const query = useQuery({ queryKey: ["archives", "detail", id, userId], queryFn: ({ signal }) => archivesApi.detail(id, signal) });
   if (query.isLoading) return <LoadingState label="正在加载曲线目录" />;
   if (query.error || !query.data) return <ErrorState error={query.error} retry={() => void query.refetch()} />;
   const item = query.data;
+  if (workspace && (workspace === "FACTORY") !== (item.data_domain === "FACTORY")) return <EmptyState title="记录属于其他工作端" description="请从当前分区的曲线列表选择记录。" />;
   return <div className="curve-analysis-page"><nav className="curve-breadcrumb" aria-label="曲线页导航"><button type="button" onClick={() => navigate("archive", id)}><ArrowLeft aria-hidden="true" />数据归档</button><span>/</span><span>{dataDomainLabels[archiveDomain(item)]}曲线分析</span></nav><p className="archive-scope-note">业务分区：{dataDomainLabels[archiveDomain(item)]} · SN：{item.serial_number ?? "未记录"} · 台架：{item.bench_id ?? "未记录"} · {item.submission_status === "APPROVED" ? "已批准记录" : "未批准记录，仅供核对，不计入正式统计"}</p>{item.processing_state !== "READY" ? <><header className="curve-page-heading"><h1>{archiveTitle(item)}</h1><button className="curve-button" type="button" onClick={() => navigate("archive", id)}>返回归档详情</button></header><div className="curve-state-card"><EmptyState title="归档曲线尚未就绪" description={item.processing_error || "文件上传与解析完成后可在此查看详细曲线。"} /></div></> : <AnalysisModes key={`${userId}:${id}`} item={item} navigate={navigate} />}</div>;
 }

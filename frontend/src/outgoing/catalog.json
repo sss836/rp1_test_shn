@@ -1,0 +1,279 @@
+{
+  "columns": [
+    "记录编号",
+    "上位机编号",
+    "样品编号",
+    "机型",
+    "测试体系",
+    "测试分类",
+    "记录层级",
+    "测试项目编号",
+    "原始检查ID",
+    "测试内容",
+    "开始时间",
+    "结束时间",
+    "测试人员",
+    "实际结果",
+    "通过标准",
+    "是否通过",
+    "备注"
+  ],
+  "rows": [
+    {
+      "level": "项目",
+      "case_code": "SYS-001",
+      "source_id": "BASIC_CHECKS",
+      "test_name": "基础自检（17项）",
+      "criterion": "保留17个原始来源ID的逐项结果及证据；缺项、失败、待复核不可记为本项目通过；父项结论由人员复核确认。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP001",
+      "test_name": "主控板热区温度",
+      "criterion": "最高可读主控温区低于本次TUI报告的limit_c门槛；具体温度阈值待补充并记录原值，不采用电机温度门槛。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP002",
+      "test_name": "镜像出厂身份",
+      "criterion": "镜像身份字段与本批次允许基准一致；具体基准待补充并保留实际值、期望值和差异。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP003",
+      "test_name": "网络接口清单",
+      "criterion": "本次主控标准要求的网口均存在，operstate为up且carrier为1；网口清单按本次绑定标准，基线默认enP4p65s0。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP005",
+      "test_name": "已安装软件版本",
+      "criterion": "本次TUI要求的基础软件包已安装；保留包名和版本。完整出厂允许软件版本清单待补充。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP007",
+      "test_name": "CAN 接口清单",
+      "criterion": "已读到can0、can1、can2、can3四路；状态、MTU、波特率仅记录，不作为本项门槛；读取失败或清单缺失不能通过。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP008",
+      "test_name": "IMU 设备命名规则",
+      "criterion": "HiPNUC命名规则存在并配置can_hipnuc，所属软件包符合原TUI判据；不据此判定IMU数据或姿态合格。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP011",
+      "test_name": "USB 设备清单",
+      "criterion": "按本次主控标准核对必需USB设备、数量及最低连接速率。默认基线：1209:2323、1a40:0101、05e3:0610各1台且≥480 Mb/s；05e3:0620为1台且≥5000 Mb/s；变更需记录标准版本。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP012",
+      "test_name": "USB 3.0 扩展坞",
+      "criterion": "适用配置中识别到USB3.0扩展坞且连接速率符合原TUI本次判据；具体速率门槛待补充。无该配置时保留不适用依据。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP013",
+      "test_name": "USB-CAN 驱动与接口",
+      "criterion": "识别USB-CAN设备1209:2323，存在绑定gs_usb的CAN接口；保留USB序列号原读数。只验证枚举与驱动绑定，不代表CAN实际通信通过。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP020",
+      "test_name": "BMS 端口配置",
+      "criterion": "BMS类型及端口已配置，对应设备存在；不将端口存在视为通信通过。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP021",
+      "test_name": "BMS 服务与新日志",
+      "criterion": "BMS服务正常且有本次启动实例最近30秒的有效数据日志；仅active或旧日志不能代替本项数据证据。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP022",
+      "test_name": "BMS 固件与硬件版本",
+      "criterion": "保留设备FW/HW原始版本及来源；应对照本次BMS允许版本清单。当前默认允许清单为空，版本合规标准待补充；READ及零占位值不算版本合规。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP029",
+      "test_name": "串口设备清单",
+      "criterion": "本次主控标准指定串口及RP020确定的BMS串口均存在；BMS为CAN时不额外要求BMS串口。清单或前置证据缺失不能通过；本项不验证收发。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "RP034",
+      "test_name": "板卡序列号",
+      "criterion": "读取到板卡原始序列号并保留；不能用整机SN补填缺失的板卡序列号。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "IMU_CONTINUOUS",
+      "test_name": "IMU连续数据",
+      "criterion": "被动接收can_hipnuc、HIPNUC ID 8、1 Mbit/s的四元数及角速度5秒；每路≥50 Hz、≥3有效帧，含窗口起止的最大间隔≤0.2秒，四元数范数0.95～1.05，无无效目标帧。只检连续性及数据有效性。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "IMU_FIRMWARE",
+      "test_name": "IMU固件版本",
+      "criterion": "实际版本读取成功且符合本次允许版本清单；当前默认允许清单为空，允许版本待补充。读到版本不自动记合格。",
+      "category": "主控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-001",
+      "source_id": "BMS_RECOVERY",
+      "test_name": "BMS重启恢复",
+      "criterion": "保留人员按现场流程完成的BMS服务恢复证据：新InvocationID、30秒内运行正常且恢复该新实例有效电压/电流/电量日志；0V占位、旧实例日志、仅active不能通过。CSV仅记录，不触发重启。",
+      "category": "主控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-002",
+      "source_id": "light_observation",
+      "test_name": "灯板点亮确认",
+      "criterion": "现场确认灯板实际亮灯且颜色符合本次批准要求；命令成功不代替目视。颜色、亮度及灯珠覆盖的批次标准待补充。",
+      "category": "主控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-003",
+      "source_id": "motor_firmware",
+      "test_name": "电机固件版本核查",
+      "criterion": "按实物机型覆盖全部24/28台电机，保留逐电机总线/ID、FW/HW/协议版本及异常；版本应符合对应型号/批次允许清单。当前允许版本清单待补充，READ不等于版本合规。",
+      "category": "主控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-004",
+      "source_id": "motor_parameters",
+      "test_name": "电机参数核查",
+      "criterion": "按实物机型逐台核对KP/KD/POS/SPD/TOR编码范围与实际已安装驱动匹配基准；保留原值、期望值及差异，若人员曾确认更新须保留逐项读回。旧TUI参数表不可作新版基准；范围一致不等于整机合格。",
+      "category": "主控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-012",
+      "source_id": "remote_estop_pairing",
+      "test_name": "远程急停开关对频测试",
+      "criterion": "按现场流程完成远程急停开关对频测试，由人员填写通过或不通过；本次未提供更细的对频条件/量化阈值，待补充。",
+      "category": "主控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-005",
+      "source_id": "calibration",
+      "test_name": "整机标定",
+      "criterion": "待补充：本批次整机标定的批准工艺、逐轴参考及验收条件；保留实际机型、配置、结果与原始报告，跳过、未测或中断不可记通过。",
+      "category": "标定"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-006",
+      "source_id": "calibration_check",
+      "test_name": "标定检查",
+      "criterion": "标零位复查按机型记录。对侧行程（限位）为选测；未测、跳过单独记录。选择限位检查时，按本次记录的参考、容差和稳定时间核对，保留实测异常。",
+      "category": "标定"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-007",
+      "source_id": "remote_estop",
+      "test_name": "远程急停",
+      "criterion": "24/28轴均必测：人员操作独立急停遥控器/无线急停按钮切断电机电源，主控保持供电；记录正常或异常及实际操作时间。电机反馈中断不能混同主控掉电，也不能单独证明电机断电。",
+      "category": "功能"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-008",
+      "source_id": "battery_hot_swap",
+      "test_name": "热换电",
+      "criterion": "24/28轴均必测：实际换电且主控全程不断电、无重启，换电后供电、BMS通信和运行状态正常；人员确认。可全程接网线；SOC变化仅为辅助证据，缺失/过期不补零，断流标未知。",
+      "category": "功能"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-009",
+      "source_id": "standing",
+      "test_name": "站立",
+      "criterion": "站立记录达到7200秒（2小时）满足时长要求；保留关键统计、低频趋势及异常快照。记录时长不证明动作执行或性能合格，结论由人员依据实测填写。",
+      "category": "运控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-010",
+      "source_id": "walking / running",
+      "test_name": "行走／跑步",
+      "criterion": "行走和跑步无两小时时长要求；分别保留walking、running原始类型、人工结论、实际证据及复测历史。不能因记录存在而自动判项目通过。",
+      "category": "运控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-010",
+      "source_id": "walking",
+      "test_name": "行走",
+      "criterion": "本动作无两小时时长要求。按现场实测由人员填写通过或不通过；如有记录，保留原始类型、时长、证据和复测历史，不自动判定动作执行或性能合格。",
+      "category": "运控"
+    },
+    {
+      "level": "子项",
+      "case_code": "SYS-010",
+      "source_id": "running",
+      "test_name": "跑步",
+      "criterion": "本动作无两小时时长要求。按现场实测由人员填写通过或不通过；如有记录，保留原始类型、时长、证据和复测历史，不自动判定动作执行或性能合格。",
+      "category": "运控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-011",
+      "source_id": "stunt",
+      "test_name": "UFO特技",
+      "criterion": "24轴由人员在机器人端手动选择UFO，特技无两小时时长要求；按现场实测填写结论并保留证据。28轴不适用，不能记通过。",
+      "category": "运控"
+    },
+    {
+      "level": "项目",
+      "case_code": "SYS-013",
+      "source_id": "dexhand_wave",
+      "test_name": "灵巧手连接与动作",
+      "criterion": "28轴双手分别取得有效六轴反馈、实测完成一轮默认空载动作、六轴无故障、退出后六轴失能。两侧均通过后整项通过。",
+      "category": "功能"
+    }
+  ]
+}

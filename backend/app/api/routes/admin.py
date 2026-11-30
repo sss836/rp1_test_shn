@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Response, status
+from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from app.api.routes.access import _access_request
@@ -25,6 +26,7 @@ from app.schemas.security import (
     ServiceCredentialRevokeRequest,
     ServiceCredentialRotateRequest,
     UserCreateRequest,
+    WorkspaceRoleChange,
     UserView,
 )
 from app.services.auth import AuthService, ServiceCredentialService
@@ -117,6 +119,16 @@ def create_user(
         if UUID(str(item["public_id"])) == user_id
     )
     return DataEnvelope(data=_user(row))
+
+
+@router.put("/users/{user_id}/role")
+def change_workspace_role(user_id: UUID, payload: WorkspaceRoleChange, actor: AdminActor, session: DbSession):
+    changed = session.execute(text("SELECT iam.admin_change_workspace_role(:id,:expected,:role,:reason,:request,CAST(:ip AS inet))"),
+                              {"id": user_id, "expected": payload.expected_role, "role": payload.role,
+                               "reason": payload.reason, "request": actor.request_id, "ip": actor.source_ip}).scalar_one()
+    if not changed:
+        raise ApiError(409, "role_conflict", "账号已变更、已停用或属于当前管理员，请刷新后核对。")
+    return DataEnvelope(data={"role": payload.role})
 
 
 @router.post(

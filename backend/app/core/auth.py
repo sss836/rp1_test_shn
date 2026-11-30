@@ -66,6 +66,16 @@ def factory_route_allowed(method: str, path: str) -> bool:
     )
 
 
+def enforce_workspace(role: Role, method: str, path: str) -> None:
+    if role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"}:
+        if not factory_route_allowed(method, path) or (
+            role == "FACTORY_VIEWER" and method.upper() not in SAFE_METHODS and path not in PASSWORD_CHANGE_ALLOWED_PATHS
+        ):
+            raise ApiError(403, "factory_scope_required", "此账号仅可访问获准的工厂页面和记录。")
+    elif role != "SYSTEM_ADMIN" and (path.startswith("/api/v1/factory/") or path.endswith("/factory-review")):
+        raise ApiError(403, "research_scope_required", "研发账号无法访问工厂数据。")
+
+
 def get_request_actor(
     request: Request,
     x_user_public_id: Annotated[str | None, Header(alias="X-User-Public-Id")] = None,
@@ -179,8 +189,7 @@ def get_request_actor(
             "password_change_required",
             "必须修改初始密码后才能访问该接口。",
         )
-    if principal.role == "FACTORY_REVIEWER" and not factory_route_allowed(request.method, request.url.path):
-        raise ApiError(403, "factory_scope_required", "工厂审批账号仅可查看工厂状态、记录并审批工厂数据。")
+    enforce_workspace(principal.role, request.method, request.url.path)
     return RequestActor(
         public_id=principal.id,
         request_id=request_id,

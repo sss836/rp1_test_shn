@@ -25,6 +25,7 @@ from app.api.routes import (
     whole_machine_presence,
     factory_monitor,
     factory_robots,
+    outgoing_tests,
     hmi_updates,
     motor_firmware,
     motor_firmware_resources,
@@ -173,6 +174,7 @@ app.include_router(hmi_presence.router)
 app.include_router(whole_machine_presence.router)
 app.include_router(factory_monitor.router)
 app.include_router(factory_robots.router)
+app.include_router(outgoing_tests.router)
 app.include_router(hmi_updates.router)
 app.include_router(motor_firmware.router)
 app.include_router(motor_firmware_resources.router)

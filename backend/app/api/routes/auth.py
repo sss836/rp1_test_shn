@@ -106,7 +106,7 @@ def login(
 def me(actor: RequestActorDep, session: DbSession) -> DataEnvelope[MeResponse]:
     access = [
         _campaign_access(row)
-        for row in ([] if actor.role == "FACTORY_REVIEWER" else SecurityRepository(session).current_campaign_access())
+        for row in ([] if actor.role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"} else SecurityRepository(session).current_campaign_access())
     ]
     return DataEnvelope(
         data=MeResponse(

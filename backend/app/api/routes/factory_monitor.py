@@ -9,7 +9,7 @@ from app.repositories.factory_monitor import FactoryMonitorRepository
 from app.schemas.common import DataEnvelope
 
 router = APIRouter(prefix='/api/v1/factory', tags=['factory-console'])
-FactoryReader = Annotated[RequestActor, Depends(require_roles('SYSTEM_ADMIN', 'TEST_EXECUTOR', 'FACTORY_REVIEWER'))]
+FactoryReader = Annotated[RequestActor, Depends(require_roles('SYSTEM_ADMIN', 'FACTORY_VIEWER', 'FACTORY_REVIEWER'))]
 
 
 @router.get('/monitor')

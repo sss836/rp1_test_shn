@@ -44,7 +44,7 @@ export default function WholeMachineHome({ navigate, onRecords, dataDomain, onDo
   const robots = query.data?.items ?? [];
   const visible = robots.filter(robot => (filter === "all" || (filter === "online" ? online(robot) : !online(robot))) && [robot.robot_id, robot.serial_number, robot.station_name].some(value => (value ?? "").toLocaleLowerCase().includes(search.trim().toLocaleLowerCase())));
   return <div className="whole-machine-home">
-    <nav className="whole-home-tabs" aria-label="整机数据分区"><button type="button" aria-pressed={domain === "RESEARCH"} onClick={() => changeDomain("RESEARCH")}>研发测试</button><button type="button" aria-pressed={domain === "FACTORY"} onClick={() => changeDomain("FACTORY")}>工厂测试</button></nav>
+    {!dataDomain && <nav className="whole-home-tabs" aria-label="整机数据分区"><button type="button" aria-pressed={domain === "RESEARCH"} onClick={() => changeDomain("RESEARCH")}>研发测试</button><button type="button" aria-pressed={domain === "FACTORY"} onClick={() => changeDomain("FACTORY")}>工厂测试</button></nav>}
     {domain === "RESEARCH" ? <WholeMachineResearch navigate={navigate} /> : <section className="whole-robot-overview">
       <PageTitle eyebrow="FACTORY TEST CONTROL" title="整机工厂测试总控" trailing={<button type="button" className="whole-refresh" disabled={query.isFetching} onClick={() => void query.refetch()}><RefreshCw aria-hidden="true" />{query.isFetching ? "读取中" : "刷新"}</button>} />
       <div className="whole-overview-summary"><span>机器人总览</span><strong>本页 {robots.length} 台</strong><span>{robots.filter(online).length} 在线</span><span>{robots.filter(robot => !online(robot)).length} 离线</span></div>

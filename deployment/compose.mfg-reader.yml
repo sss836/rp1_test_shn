@@ -1,0 +1,9 @@
+services:
+  api:
+    environment:
+      MFG_READER_ORIGIN: ${MFG_READER_ORIGIN:-https://mfg-test.roboparty.com}
+      MFG_READER_CREDENTIALS_FILE: /run/secrets/mfg-reader
+    secrets: [mfg-reader]
+secrets:
+  mfg-reader:
+    file: ${MFG_READER_FILE:?Set the external manufacturing viewer credential file}

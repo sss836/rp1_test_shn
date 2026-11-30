@@ -17,13 +17,15 @@ import {
   Sun
 } from "lucide-react";
 import { useQuery } from "@tanstack/react-query";
+import { FactoryNavigation, factoryPageLabel } from "./outgoing/FactoryNavigation";
+import { WorkspaceChoice, permitsWorkspace, type Workspace } from "./WorkspaceChoice";
 import { useAuth } from "./auth";
 import { HomePage } from "./pages/HomePage";
 import WholeMachineHome from "./pages/WholeMachineHome";
 import { AuthLoading, AuthUnavailable, LoginScreen, LogoutNotice, PasswordChangeScreen } from "./pages/AuthScreens";
 import { EmptyState, LoadingState } from "./components/Workbench";
 import {
-  locationHref,
+  isOutgoingView, outgoingViews, locationHref,
   readLocation,
   type LocationState,
   type View
@@ -50,6 +52,7 @@ const LiveRunsPage = lazy(() => import("./pages/LiveRunsPage"));
 const HmiStationsPage = lazy(() => import("./pages/HmiStationsPage"));
 const BenchOverviewPage = lazy(() => import("./pages/BenchOverviewPage"));
 const SubmissionsPage = lazy(() => import("./pages/SubmissionsPage"));
+const OutgoingTests = lazy(() => import("./outgoing/OutgoingTests"));
 const FactoryPage = lazy(() => import("./pages/FactoryPage"));
 const CsvImportPage = lazy(() => import("./pages/CsvImportPage"));
 const ArchivesPage = lazy(() => import("./pages/ArchivesPage"));
@@ -69,7 +72,6 @@ const navItems: Array<{ view: View; label: string; icon: typeof LayoutDashboard 
 ];
 
 const dataNavItems: typeof navItems = [
-  { view: "factory", label: "工厂", icon: ArchiveIcon },
   { view: "archives", label: "数据归档", icon: ArchiveIcon },
   { view: "curves", label: "曲线分析", icon: ChartNoAxesCombined }
 ];
@@ -83,12 +85,33 @@ function initialTheme(): "day" | "night" {
 }
 
 export default function App() {
-  const { status, session, logout, logoutPending } = useAuth();
+  const { status, session } = useAuth();
+  if (status === "booting") return <AuthLoading />;
+  if (status === "unavailable") return <AuthUnavailable />;
+  if (status === "anonymous" || !session) return <LoginScreen />;
+  if (session.user.must_change_password) return <PasswordChangeScreen />;
+  return <WorkspaceApp key={`${session.user.id}:${session.user.role}:${session.expires_at}`} />;
+}
+
+function WorkspaceApp() {
+  const { session, logout, logoutPending } = useAuth();
+  const [workspace, setWorkspace] = useState<Workspace | null>(null);
   const [requestedLocation, setLocation] = useState<LocationState>(() => readLocation());
-  const factoryOnly = session?.user.role === "FACTORY_REVIEWER";
-  const location = useMemo<LocationState>(() => factoryOnly
-    ? { ...requestedLocation, view: ["factory", "archive", "curves", "account"].includes(requestedLocation.view) ? requestedLocation.view : "factory", domain: "FACTORY" }
-    : requestedLocation, [factoryOnly, requestedLocation]);
+  const factoryOnly = workspace === "FACTORY";
+  const location = useMemo<LocationState>(() => {
+    if (factoryOnly) {
+      const allowed: View[] = [...outgoingViews, "factory", "home", "archive", "archives", "curves", "account"];
+      if (session?.user.role === "SYSTEM_ADMIN") allowed.push("import", "admin");
+      if (!allowed.includes(requestedLocation.view) || requestedLocation.domain !== "FACTORY" && requestedLocation.view !== "factory" && !isOutgoingView(requestedLocation.view)) {
+        return { view: "outgoing", domain: "FACTORY", kind: "WHOLE_MACHINE", id: null, part: null };
+      }
+      return { ...requestedLocation, kind: "WHOLE_MACHINE", domain: "FACTORY" };
+    }
+    if ((requestedLocation.view === "factory" || isOutgoingView(requestedLocation.view)) || requestedLocation.domain === "FACTORY") {
+      return { view: "home", domain: "RESEARCH", kind: "WHOLE_MACHINE", id: null, part: null };
+    }
+    return { ...requestedLocation, domain: requestedLocation.domain ?? "RESEARCH" };
+  }, [factoryOnly, requestedLocation, session?.user.role]);
   const assistantPage=useAssistantContext();
   const [theme, setTheme] = useState<"day" | "night">(initialTheme);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
@@ -99,7 +122,7 @@ export default function App() {
   const pending = useQuery({
     queryKey: ["admin-pending"],
     queryFn: ({ signal }) => adminApi.requests("PENDING", signal),
-    enabled: status === "authenticated" && session?.user.role === "SYSTEM_ADMIN" && !session.user.must_change_password,
+    enabled: workspace === "RESEARCH" && session?.user.role === "SYSTEM_ADMIN" && !session.user.must_change_password,
     refetchInterval: 30_000,
     refetchOnWindowFocus: true
   });
@@ -184,43 +207,52 @@ export default function App() {
 
   const navView = location.domain === "FACTORY" && ["factory", "archives", "archive", "import", "curves"].includes(location.view) ? "factory" : location.view === "asset" ? "assets" : ["archive", "import"].includes(location.view) ? location.domain === "FACTORY" ? "factory" : "archives" : location.view;
 
-  if (status === "booting") return <AuthLoading />;
-  if (status === "unavailable") return <AuthUnavailable />;
-  if (status === "anonymous") return <LoginScreen />;
-  if (session?.user.must_change_password) return <PasswordChangeScreen />;
-
+  function choose(next: Workspace) {
+    if (!session || !permitsWorkspace(session.user.role, next)) return;
+    const requestedFactory = requestedLocation.domain === "FACTORY" || (requestedLocation.view === "factory" || isOutgoingView(requestedLocation.view));
+    if (requestedFactory !== (next === "FACTORY")) {
+      const start: LocationState = { view: next === "FACTORY" ? "outgoing" : "home", kind: "WHOLE_MACHINE", domain: next, id: null, part: null };
+      window.history.replaceState({}, "", locationHref(start));
+      setLocation(start);
+    }
+    setWorkspace(next);
+  }
+  if (!workspace) return <WorkspaceChoice choose={choose} />;
   return (
-    <div className="app-shell">
+    <div className={factoryOnly ? "app-shell mfg-shell" : "app-shell"}>
       <a className="skip-link" href="#main-content">跳到主要内容</a>
-      <header className="app-header">
-        <button className="brand" type="button" onClick={() => go(factoryOnly ? "factory" : "home", null, location.kind, null, factoryOnly ? "FACTORY" : "RESEARCH")} aria-label={factoryOnly ? "返回工厂" : "返回测试总控首页"}>
+      {factoryOnly ? <><FactoryNavigation view={location.view} user={session!.user} navigate={view => go(view, null, "WHOLE_MACHINE", null, "FACTORY")}
+        choose={() => setWorkspace(null)} logout={() => void logout()} busy={logoutPending}/>
+        <header className="mfg-topbar"><button onClick={() => setWorkspace(null)}>工作空间</button><span>›</span>工厂端<span>›</span><strong>{factoryPageLabel(location.view)}</strong></header></> : <header className="app-header">
+        <button className="brand" type="button" onClick={() => go("home", null, location.kind, null, "RESEARCH")} aria-label="返回测试总控首页">
           <img src="/assets/roboparty-logo.png" alt="RoboParty" width="122" height="42" />
-          <span><strong>RP1 可靠性测试平台</strong><small>RELIABILITY CONTROL</small></span>
+          <span><strong>RP1 研发端</strong><small>RELIABILITY CONTROL</small></span>
         </button>
-        {factoryOnly && <div className="object-switch" aria-label="账号范围"><span>工厂审批</span></div>}
+
         {!factoryOnly && <div className="object-switch" role="group" aria-label="测试对象类型">
           <button type="button" className={location.kind === "WHOLE_MACHINE" ? "active" : ""} aria-pressed={location.kind === "WHOLE_MACHINE"} onClick={() => switchKind("WHOLE_MACHINE")}>整机</button>
           <button type="button" className={location.kind === "MODULE" ? "active" : ""} aria-pressed={location.kind === "MODULE"} onClick={() => switchKind("MODULE")}>模块</button>
         </div>}
         <nav className="primary-nav" aria-label="主要页面">
           <div className="primary-nav-scroll" role="group" aria-label="其他主要页面，可横向滚动" tabIndex={0}>
-          {[...(factoryOnly ? [] : navItems), ...(!factoryOnly && session?.user.role !== "VIEWER" ? [{ view: "submissions" as View, label: "测试数据审批", icon: ShieldCheck }] : [])].map((item) => {
+          {[...navItems, ...(!factoryOnly && session?.user.role !== "VIEWER" ? [{ view: "submissions" as View, label: "测试数据审批", icon: ShieldCheck }] : [])].map((item) => {
             const Icon = item.icon;
             const active = navView === item.view;
-            return <button key={item.view} type="button" className={active ? "active" : ""} aria-current={active ? "page" : undefined} onClick={() => go(item.view, null, location.kind, null, item.view === "factory" ? "FACTORY" : "RESEARCH")}><Icon aria-hidden="true" />{item.label}</button>;
+            return <button key={item.view} type="button" className={active ? "active" : ""} aria-current={active ? "page" : undefined} onClick={() => go(item.view, null, location.kind, null, workspace)}><Icon aria-hidden="true" />{item.label}</button>;
           })}
           </div>
           <span className="primary-nav-scroll-hint" title="横向滚动查看更多页面" aria-hidden="true">↔</span>
           <div className="primary-nav-data">
-            {dataNavItems.filter(item => !factoryOnly || item.view === "factory").map((item) => {
+            {(factoryOnly ? [] : dataNavItems).map((item) => {
               const Icon = item.icon;
               const active = navView === item.view;
-              return <button key={item.view} type="button" className={active ? "active" : ""} aria-current={active ? "page" : undefined} onClick={() => go(item.view, null, location.kind, null, item.view === "factory" ? "FACTORY" : "RESEARCH")}><Icon aria-hidden="true" />{item.label}</button>;
+              return <button key={item.view} type="button" className={active ? "active" : ""} aria-current={active ? "page" : undefined} onClick={() => go(item.view, null, location.kind, null, workspace)}><Icon aria-hidden="true" />{item.label}</button>;
             })}
           </div>
         </nav>
         <div className="header-actions">
-          {session?.user.role === "SYSTEM_ADMIN" && (
+          <button type="button" className="admin-entry" onClick={() => { setAccountMenuOpen(false); setWorkspace(null); }}>切换工作端</button>
+          {!factoryOnly && session?.user.role === "SYSTEM_ADMIN" && (
             <button className="admin-entry" type="button" onClick={() => go("admin")}>
               <ShieldCheck aria-hidden="true" />管理工作台
               {(pending.data?.length ?? 0) > 0 && <span>{pending.data?.length}</span>}
@@ -283,20 +315,21 @@ export default function App() {
             )}
           </div>
         </div>
-      </header>
+      </header>}
       <main id="main-content" tabIndex={-1}>
         <LogoutNotice />
         <Suspense fallback={<LoadingState label="正在加载页面" />}>
         {location.view === "catalog" && <CatalogPage assetKind={location.kind} navigate={(id) => go("test-case", id)} />}
         {location.view === "planning" && <PlanningPage key={location.kind+(location.id??"")} assetKind={location.kind} initialCampaignId={location.id??undefined} />}
-        {location.view === "home" && (location.kind === "WHOLE_MACHINE" ? <WholeMachineHome dataDomain={location.domain === "FACTORY" ? "FACTORY" : "RESEARCH"} onDomainChange={domain => go("home", null, "WHOLE_MACHINE", null, domain)} navigate={(view, id, part) => go(view, id ?? null, location.kind, part ?? null)} onRecords={(robotId, sourceId) => go("factory", robotId, "WHOLE_MACHINE", null, "FACTORY", sourceId)} /> : <HomePage assetKind={location.kind} navigate={(view, id, part) => go(view, id ?? null, location.kind, part ?? null)} />)}
+        {isOutgoingView(location.view) && <OutgoingTests key={location.view} view={location.view} id={location.id} navigate={(view, id) => go(view, id ?? null, "WHOLE_MACHINE", null, "FACTORY")} />}
+        {location.view === "home" && (location.kind === "WHOLE_MACHINE" ? <WholeMachineHome dataDomain={factoryOnly ? "FACTORY" : "RESEARCH"} navigate={(view, id, part) => go(view, id ?? null, location.kind, part ?? null)} onRecords={(robotId, sourceId) => go("factory", robotId, "WHOLE_MACHINE", null, "FACTORY", sourceId)} /> : <HomePage assetKind={location.kind} navigate={(view, id, part) => go(view, id ?? null, location.kind, part ?? null)} />)}
         {location.view === "durations" && <DurationsPage assetKind={location.kind} navigate={(view, id) => go(view, id ?? null)} />}
         {location.view === "mtbf" && <MtbfPage assetKind={location.kind} />}
         {location.view === "assets" && <AssetsPage assetKind={location.kind} part={location.part} selectPart={(nextPart) => go("assets", null, location.kind, nextPart)} clearPart={() => go("assets", null, location.kind)} navigate={(view, id) => go(view, id ?? null)} />}
         {location.view === "asset" && location.id && <AssetDetailPage id={location.id} navigate={(view, id) => go(view, id ?? null)} />}
         {location.view === "test-case" && location.id && <TestCaseDetailPage id={location.id} navigate={(view, id) => go(view, id ?? null)} />}
         {location.view === "execution" && location.id && <ExecutionDetailPage id={location.id} navigate={(view, id) => go(view, id ?? null)} />}
-        {location.view === "account" && <AccountPage />}
+        {location.view === "account" && <AccountPage factory={factoryOnly} />}
         {location.view === "live" && <LiveRunsPage navigate={(view, id) => go(view, id ?? null)} />}
         {location.view === "stations" && <HmiStationsPage />}
         {location.view === "benches" && <BenchOverviewPage key={location.id??"all"} initialStationId={location.id??undefined} navigate={(view) => go(view)} />}
@@ -304,17 +337,17 @@ export default function App() {
         {(location.view === "factory" || location.view === "archives" && location.domain === "FACTORY") && <FactoryPage key={`${location.id ?? ""}:${location.source ?? ""}:${location.factoryArchive ?? ""}`} robotId={location.id ?? undefined} sourceId={location.source} initialArchiveId={location.factoryArchive} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
         {location.view === "archives" && location.domain !== "FACTORY" && <ArchivesPage key={location.domain} domain={location.domain === "UNCLASSIFIED" ? "UNCLASSIFIED" : "RESEARCH"} onDomainChange={(domain) => go("archives", null, location.kind, null, domain)} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
         {location.view === "import" && <CsvImportPage key={location.domain} domain={location.domain === "FACTORY" ? "FACTORY" : "RESEARCH"} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
-        {location.view === "archive" && location.id && <ArchiveDetailPage id={location.id} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
+        {location.view === "archive" && location.id && <ArchiveDetailPage workspace={workspace} id={location.id} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
         {location.view === "curves" && !location.id && <ArchivesPage key={location.domain} mode="curves" domain={location.domain ?? "RESEARCH"} onDomainChange={(domain) => go("curves", null, location.kind, null, domain)} navigate={(view, id, domain) => go(view, id ?? null, location.kind, null, domain)} />}
-        {location.view === "curves" && location.id && <CurveAnalysisPage id={location.id} navigate={(view, id) => go(view, id)} />}
+        {location.view === "curves" && location.id && <CurveAnalysisPage workspace={workspace} id={location.id} navigate={(view, id) => go(view, id)} />}
         {location.view === "access-request" && <AccessRequestPage />}
-        {location.view === "admin" && <AdminWorkspace />}
+        {location.view === "admin" && <AdminWorkspace factory={factoryOnly} />}
         {["asset", "test-case", "execution", "archive"].includes(location.view) && !location.id && (
           <EmptyState title="页面地址缺少业务标识" description="请通过样品、Test Case 或 Execution 列表重新进入详情。" />
         )}
         </Suspense>
       </main>
-      {session&&["SYSTEM_ADMIN","TEST_EXECUTOR"].includes(session.user.role)&&<AssistantPanel key={`${session.user.id}:${session.expires_at}`} accountKey={`${session.user.id}:${session.expires_at}`} context={{view:location.view,kind:location.kind,...(location.id&&/^[0-9a-f-]{36}$/i.test(location.id)?{object_id:location.id}:{}),...(assistantPage?.view===location.view?assistantPage:{})}} navigate={(view,id)=>go(view,id)}/>}
+      {!factoryOnly&&session&&["SYSTEM_ADMIN","TEST_EXECUTOR"].includes(session.user.role)&&<AssistantPanel key={`${session.user.id}:${session.expires_at}`} accountKey={`${session.user.id}:${session.expires_at}`} context={{view:location.view,kind:location.kind,...(location.id&&/^[0-9a-f-]{36}$/i.test(location.id)?{object_id:location.id}:{}),...(assistantPage?.view===location.view?assistantPage:{})}} navigate={(view,id)=>go(view,id)}/>}
     </div>
   );
 }

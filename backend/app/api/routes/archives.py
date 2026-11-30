@@ -23,7 +23,7 @@ from app.services.curve_query import CurveQueryService
 factory_router = APIRouter(prefix="/api/v1/factory", tags=["factory-test-statistics"])
 router = APIRouter(prefix="/api/v1/archives", tags=["central-test-archives"])
 Operator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR"))]
-Reader = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "VIEWER", "FACTORY_REVIEWER"))]
+Reader = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "VIEWER", "FACTORY_REVIEWER", "FACTORY_VIEWER"))]
 FactoryReviewer = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"))]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=200)]
 Reference = Annotated[str, Query(min_length=1,max_length=300)]

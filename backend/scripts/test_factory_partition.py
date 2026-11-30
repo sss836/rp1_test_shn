@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Create a new disposable PostgreSQL/database/files volume; never reuse site DB settings."""
 import argparse
+import io
+import tarfile
 import os
 from pathlib import Path
 import secrets
@@ -24,10 +26,11 @@ def main():
     def flags(keys):return [item for k in keys for item in ('-e',k)]
     made=False;volume_made=False
     baseline=tempfile.TemporaryDirectory(prefix='rp1-factory-baseline-')
-    baseline_paths=['app/main.py','app/api/routes/archives.py','app/repositories/archives.py','app/schemas/archives.py','tests/test_archives.py']
-    for path in baseline_paths:
-        target=Path(baseline.name)/path;target.parent.mkdir(parents=True,exist_ok=True)
-        target.write_bytes(subprocess.check_output(['git','show','d04ef766524e25cab8206f6dd9df0f726464b16b:backend/'+path],cwd=ROOT))
+    # The pre-0052 seed needs a complete, matching application and test helpers.
+    revision = 'd04ef766524e25cab8206f6dd9df0f726464b16b'
+    snapshot = subprocess.check_output(['git', 'archive', revision, 'backend/app', 'backend/tests'], cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(snapshot)) as archive:
+        archive.extractall(baseline.name, filter='data')
     try:
         run(['docker','volume','create','--label','rp1.disposable=factory-partition-test',volume],stdout=subprocess.DEVNULL);volume_made=True
         run(['docker','run','-d','--name',name,'--label','rp1.disposable=factory-partition-test',*flags(('POSTGRES_USER','POSTGRES_DB','POSTGRES_PASSWORD','RP1_APP_USER','RP1_APP_PASSWORD','RP1_READONLY_USER','RP1_READONLY_PASSWORD')),'-v',str(ROOT/'database/docker-entrypoint-initdb.d')+':/docker-entrypoint-initdb.d:ro','postgres:16-alpine'],stdout=subprocess.DEVNULL);made=True
@@ -41,7 +44,10 @@ def main():
         env['HMI_TEST_ADMIN_URL']=env['DATABASE_URL']
         env.update(DATABASE_URL=f"postgresql+psycopg://rp1_app:{env['RP1_APP_PASSWORD']}@127.0.0.1:5432/{env['POSTGRES_DB']}",APP_ENV='test',AUTH_MODE='session',AUTH_COOKIE_SECURE='false',PYTHONPATH='/app:/hmi',SEED_ADMIN_USERNAME='',ARCHIVE_ROOT='/archive',ASSISTANT_ENABLED='false')
         base_command=['docker','run','--rm','--user','0','--network','container:'+name,'--workdir','/app','-v',str(ROOT/'backend')+':/app:ro','-v',str(ROOT/'database')+':/database:ro','-v',str(ROOT/'hmi')+':/hmi:ro','-v',volume+':/archive',*flags(('DATABASE_URL','HMI_TEST_ADMIN_URL','APP_ENV','AUTH_MODE','AUTH_COOKIE_SECURE','PYTHONPATH','SEED_ADMIN_USERNAME','ARCHIVE_ROOT','ASSISTANT_ENABLED'))]
-        overlays=[item for path in baseline_paths for item in ('-v',str(Path(baseline.name)/path)+':/app/'+path+':ro')]
+        old = Path(baseline.name) / 'backend'
+        seed = ROOT / 'backend/tests/factory_partition_legacy_seed.py'
+        (old / 'tests' / seed.name).write_bytes(seed.read_bytes())
+        overlays = ['-v', f'{old}/app:/app/app:ro', '-v', f'{old}/tests:/app/tests:ro']
         print('Seed actual pre-0052 approval evidence through predecessor API modules and real sessions',flush=True)
         run([*base_command,*overlays,args.tools_image,'python','-m','pytest','-p','no:cacheprovider','-c','pytest.ini','tests/factory_partition_legacy_seed.py','-q','--disable-warnings'])
         app_url=env['DATABASE_URL'];env['DATABASE_URL']=env['HMI_TEST_ADMIN_URL']

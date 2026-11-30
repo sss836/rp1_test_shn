@@ -7,7 +7,7 @@ from uuid import UUID
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 
-Role = Literal["VIEWER", "TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_REVIEWER"]
+Role = Literal["VIEWER", "TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_REVIEWER", "FACTORY_VIEWER"]
 PrincipalKind = Literal["HUMAN", "SERVICE"]
 AccessLevel = Literal["VIEW", "EDIT"]
 AccessRequestStatus = Literal["PENDING", "APPROVED", "REJECTED", "CANCELLED"]
@@ -235,3 +235,8 @@ class ServiceCredentialRevocation(BaseModel):
     service_id: UUID
     revoked_count: int
     principal_disabled: bool
+
+
+class WorkspaceRoleChange(ReasonRequest):
+    expected_role: Role
+    role: Role

@@ -19,7 +19,7 @@ from app.services.factory_robot_results import FactoryRobotResultStorage, MAX_CS
 
 
 router = APIRouter(prefix="/api/v1/factory", tags=["factory-robot-result-summaries"])
-Reader = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER", "VIEWER"))]
+Reader = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER", "VIEWER", "FACTORY_VIEWER"))]
 Operator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR"))]
 Reviewer = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"))]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=200)]

@@ -34,7 +34,7 @@ export function ForbiddenState() {
   );
 }
 
-export function AccountPage() {
+export function AccountPage({ factory = false }: { factory?: boolean }) {
   const { session, changePassword } = useAuth();
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
@@ -76,14 +76,14 @@ export function AccountPage() {
           <h2><KeyRound aria-hidden="true" />修改密码</h2>
           <form className="compact-form" onSubmit={submit} aria-busy={busy}>
             <label>当前密码<input type="password" autoComplete="current-password" value={current} onChange={(event) => setCurrent(event.target.value)} required /></label>
-            <label>新密码<input type="password" autoComplete="new-password" minLength={6} value={next} onChange={(event) => setNext(event.target.value)} required /></label>
+            <label>新密码<input type="password" autoComplete="new-password" minLength={6} placeholder="至少 6 位，可用纯数字" value={next} onChange={(event) => setNext(event.target.value)} required /></label>
             <label>确认新密码<input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} required /></label>
             <ErrorLine error={error} />{message && <p className="form-success">{message}</p>}
             <button className="primary-button" type="submit" disabled={busy}>{busy ? "正在更新…" : "更新密码"}</button>
           </form>
         </section>
       </div>
-      <section className="security-section grants-section"><h2>当前 Campaign 授权</h2>{session?.user.role === "SYSTEM_ADMIN" && <p className="inline-note">系统管理员具有所有 ACTIVE Campaign 的全局 EDIT 能力，无需单独申请。</p>}<div className="grant-list">{session?.campaign_access.length ? session.campaign_access.map((grant) => <div className="grant-row" key={grant.campaign_id}><div><strong>{grant.campaign_code}</strong><span>{grant.campaign_name}</span></div><span className={`access-pill ${grant.access_level.toLowerCase()}`}>{grant.access_level}</span><time>{formatDate(grant.granted_at)}</time></div>) : <p className="empty-line">暂无 Campaign 授权。</p>}</div></section>
+      {!factory && <section className="security-section grants-section"><h2>当前 Campaign 授权</h2>{session?.user.role === "SYSTEM_ADMIN" && <p className="inline-note">系统管理员具有所有 ACTIVE Campaign 的全局 EDIT 能力，无需单独申请。</p>}<div className="grant-list">{session?.campaign_access.length ? session.campaign_access.map((grant) => <div className="grant-row" key={grant.campaign_id}><div><strong>{grant.campaign_code}</strong><span>{grant.campaign_name}</span></div><span className={`access-pill ${grant.access_level.toLowerCase()}`}>{grant.access_level}</span><time>{formatDate(grant.granted_at)}</time></div>) : <p className="empty-line">暂无 Campaign 授权。</p>}</div></section>}
     </div>
   );
 }
@@ -145,10 +145,11 @@ export function AccessRequestPage() {
 
 type AdminTab = "pending" | "users" | "grants" | "audit";
 
-export function AdminWorkspace() {
+export function AdminWorkspace({ factory = false }: { factory?: boolean }) {
   const { session } = useAuth();
   const [tab, setTab] = useState<AdminTab>("pending");
   if (session?.user.role !== "SYSTEM_ADMIN") return <ForbiddenState />;
+  if (factory) return <div className="admin-workspace"><UsersPanel /></div>;
   return (
     <div className="admin-workspace">
       <header><div><span className="eyebrow">SECURITY ADMINISTRATION</span><h1 data-page-heading tabIndex={-1}>管理工作台</h1></div><ShieldCheck aria-hidden="true" /></header>
@@ -188,6 +189,18 @@ function PendingPanel() {
   return <section><div className="panel-heading"><div><h2>待审批申请</h2><p>审批理由必填；管理员不能审批自己的申请。</p></div><span className="count-badge">{queue.data?.length ?? 0}</span></div><div className="approval-list">{queue.data?.length ? queue.data.map((item) => <article key={item.id}><div className="approval-main"><strong>{item.requester_username}</strong><span>{item.campaign_code} · {item.campaign_name}</span><p>{item.reason}</p><time>{formatDate(item.created_at)}</time></div><span className={`access-pill ${item.requested_level.toLowerCase()}`}>{item.requested_level}</span><label>审批理由<input value={reasons[item.id] ?? ""} onChange={(event) => setReasons((value) => ({ ...value, [item.id]: event.target.value }))} placeholder="填写决定依据" /></label><div className="approval-actions"><button className="approve-button" disabled={!reasons[item.id]?.trim() || decide.isPending} onClick={() => act(item.id, "approve")}><Check />批准</button><button className="reject-button" disabled={!reasons[item.id]?.trim() || decide.isPending} onClick={() => act(item.id, "reject")}><X />拒绝</button></div></article>) : <p className="empty-line">{queue.isLoading ? "正在加载审批队列…" : "当前没有待审批申请。"}</p>}</div><ErrorLine error={queue.error ?? decide.error} /></section>;
 }
 
+function RoleEditor({ id, current }: { id: string; current: Role }) {
+  const [role, setRole] = useState<Role>(current);
+  const [reason, setReason] = useState("");
+  const cache = useQueryClient();
+  const change = useMutation({ mutationFn: () => adminApi.changeRole(id, current, role, reason.trim()),
+    onSuccess: () => cache.invalidateQueries({ queryKey: ["admin-users"] }) });
+  return <details><summary>调整账号权限</summary><form onSubmit={e => { e.preventDefault(); change.mutate(); }}>
+    <label>新角色<select value={role} onChange={e => setRole(e.target.value as Role)}>{Object.entries(roleLabels).map(([k,v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+    <label>变更理由<input required maxLength={300} value={reason} onChange={e => setReason(e.target.value)} /></label>
+    <button disabled={role === current || !reason.trim() || change.isPending}>保存并撤销该账号旧会话</button><ErrorLine error={change.error}/></form></details>;
+}
+
 function UsersPanel() {
   const { session } = useAuth();
   const queryClient = useQueryClient();
@@ -200,7 +213,7 @@ function UsersPanel() {
     if (!disableReasons[id]?.trim() || !window.confirm("停用后该用户的所有会话将立即撤销。确认继续？")) return;
     disable.mutate(id);
   }
-  return <section><div className="panel-heading"><div><h2>用户管理</h2><p>固定角色；工厂审批员仅可查看及审批工厂数据。</p></div><span className="count-badge">{users.data?.length ?? 0}</span></div><form className="admin-create-form" onSubmit={(event) => { event.preventDefault(); create.mutate(); }}><h3><UserPlus />创建本地账户</h3><label>用户名<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} pattern="[a-z0-9][a-z0-9._-]{0,127}" required /></label><label>显示名称<input value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} required /></label><label>角色<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value as Role })}><option value="VIEWER">VIEWER</option><option value="TEST_EXECUTOR">TEST_EXECUTOR</option><option value="SYSTEM_ADMIN">SYSTEM_ADMIN</option><option value="FACTORY_REVIEWER">工厂审批员</option></select></label><label>初始密码<input type="password" autoComplete="new-password" minLength={6} value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} required /></label><label className="check-label"><input type="checkbox" checked={form.must_change_password} onChange={(event) => setForm({ ...form, must_change_password: event.target.checked })} />首次登录强制改密</label><button className="primary-button" disabled={create.isPending}>{create.isPending ? "创建中…" : "创建账户"}</button><ErrorLine error={create.error} /></form><div className="user-table"><div className="table-head"><span>账户</span><span>角色 / 状态</span><span>停用控制</span></div>{users.data?.map((user) => <div className="user-row" key={user.id}><div><strong>{user.display_name}</strong><span>{user.username}</span></div><div><span className={`role-pill ${user.role.toLowerCase()}`}>{roleLabels[user.role]}</span><small>{user.enabled ? "ENABLED" : "DISABLED"}{user.must_change_password ? " · 待改密" : ""}</small></div><div>{user.id === session?.user.id ? <span className="inline-note">当前账户不可停用</span> : user.enabled ? <><input aria-label={`停用 ${user.username} 的理由`} value={disableReasons[user.id] ?? ""} onChange={(event) => setDisableReasons((value) => ({ ...value, [user.id]: event.target.value }))} placeholder="停用理由" /><button className="reject-button" onClick={() => disableUser(user.id)} disabled={!disableReasons[user.id]?.trim() || disable.isPending}><Ban />停用</button></> : <span>已停用</span>}</div></div>)}</div><ErrorLine error={users.error ?? disable.error} /></section>;
+  return <section><div className="panel-heading"><div><h2>用户管理</h2><p>工厂与研发账号分别访问本端，系统管理员可进入两端。</p></div><span className="count-badge">{users.data?.length ?? 0}</span></div><form className="admin-create-form" onSubmit={(event) => { event.preventDefault(); create.mutate(); }}><h3><UserPlus />创建本地账户</h3><label>用户名<input value={form.username} onChange={(event) => setForm({ ...form, username: event.target.value })} pattern="[a-z0-9][a-z0-9._-]{0,127}" required /></label><label>显示名称<input value={form.display_name} onChange={(event) => setForm({ ...form, display_name: event.target.value })} required /></label><label>角色<select value={form.role} onChange={(event) => setForm({ ...form, role: event.target.value as Role })}>{Object.entries(roleLabels).map(([key,label]) => <option key={key} value={key}>{label}</option>)}</select></label><label>初始密码<input type="password" autoComplete="new-password" minLength={6} placeholder="至少 6 位，可用纯数字" value={form.password} onChange={(event) => setForm({ ...form, password: event.target.value })} required /></label><label className="check-label"><input type="checkbox" checked={form.must_change_password} onChange={(event) => setForm({ ...form, must_change_password: event.target.checked })} />首次登录强制改密</label><button className="primary-button" disabled={create.isPending}>{create.isPending ? "创建中…" : "创建账户"}</button><ErrorLine error={create.error} /></form><div className="user-table"><div className="table-head"><span>账户</span><span>角色 / 状态</span><span>停用控制</span></div>{users.data?.map((user) => <div className="user-row" key={user.id}><div><strong>{user.display_name}</strong><span>{user.username}</span></div><div><span className={`role-pill ${user.role.toLowerCase()}`}>{roleLabels[user.role]}</span>{user.enabled && user.kind === "HUMAN" && user.id !== session?.user.id && <RoleEditor key={user.role} id={user.id} current={user.role}/>}<small>{user.enabled ? "ENABLED" : "DISABLED"}{user.must_change_password ? " · 待改密" : ""}</small></div><div>{user.id === session?.user.id ? <span className="inline-note">当前账户不可停用</span> : user.enabled ? <><input aria-label={`停用 ${user.username} 的理由`} value={disableReasons[user.id] ?? ""} onChange={(event) => setDisableReasons((value) => ({ ...value, [user.id]: event.target.value }))} placeholder="停用理由" /><button className="reject-button" onClick={() => disableUser(user.id)} disabled={!disableReasons[user.id]?.trim() || disable.isPending}><Ban />停用</button></> : <span>已停用</span>}</div></div>)}</div><ErrorLine error={users.error ?? disable.error} /></section>;
 }
 
 function GrantsPanel() {
