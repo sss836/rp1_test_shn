@@ -1,7 +1,7 @@
 From 326fd6a3b1791fea8ee2afc9cb205065590cf574 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Tue, 1 Dec 2026 11:11:18 +0800
-Subject: [PATCH 1/2] Share authenticated factory station snapshots every five
+Subject: [PATCH 1/3] Share authenticated factory station snapshots every five
  minutes
 
 ---
@@ -330,7 +330,7 @@ index 3cb06a9..6d63ed7 100644
 From ca45ac68476e3ac36ea38c59a0975a661fe6aaa1 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Tue, 1 Dec 2026 11:48:37 +0800
-Subject: [PATCH 2/2] Simplify the native workstation header and move sign-in
+Subject: [PATCH 2/3] Simplify the native workstation header and move sign-in
  into an account dialog
 
 ---
@@ -656,6 +656,390 @@ index 1bcd312..b1ea043 100644
          assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
          w.login()
          assert not service.calls and "个人账号" in w.platform_notice.text()
+-- 
+2.43.0
+
+
+From 67e7ca9064b7a33e9f9cf20e30179d4c2f178d3b Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 1 Dec 2026 11:55:42 +0800
+Subject: [PATCH 3/3] Limit the whole-machine workstation to manufacturing
+ logins and expose software updates
+
+---
+ pyproject.toml                             |   2 +-
+ src/rp1_monitor/__init__.py                |   2 +-
+ src/rp1_monitor/desktop_platform.py        | 102 ++++-----------------
+ src/rp1_monitor/desktop_software_update.py |   4 +-
+ src/rp1_monitor/platform_client.py         |   4 +
+ tests/test_desktop_platform.py             |   2 +-
+ tests/test_desktop_platform_mfg.py         |  13 ++-
+ tests/test_platform_client_mfg.py          |   6 +-
+ 8 files changed, 38 insertions(+), 97 deletions(-)
+
+diff --git a/pyproject.toml b/pyproject.toml
+index 8df6964..941eaca 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "rp1-monitor-pc"
+-version = "0.4.6+20261201.2"
++version = "0.4.6+20261201.3"
+ description = "PC monitor, relay, dashboard, PostgreSQL and AI diagnostics"
+ requires-python = ">=3.10"
+ dependencies = ["pydantic>=2.10,<3", "httpx>=0.27,<1", "websockets>=15,<16", "PyYAML>=6,<7"]
+diff --git a/src/rp1_monitor/__init__.py b/src/rp1_monitor/__init__.py
+index e874e77..e3fc360 100644
+--- a/src/rp1_monitor/__init__.py
++++ b/src/rp1_monitor/__init__.py
+@@ -1,3 +1,3 @@
+ """RP1 read-only whole-robot monitoring."""
+ 
+-__version__ = "0.4.6+20261201.2"
++__version__ = "0.4.6+20261201.3"
+diff --git a/src/rp1_monitor/desktop_platform.py b/src/rp1_monitor/desktop_platform.py
+index 18fd2f2..9d037a7 100644
+--- a/src/rp1_monitor/desktop_platform.py
++++ b/src/rp1_monitor/desktop_platform.py
+@@ -220,6 +220,9 @@ class LazyPlatformService:
+ 
+     def operation(self, action, payload):
+         self._check_cancelled()
++        if action == "configure" and (payload.get("system") != "MFG" or payload.get("workstation_type") != "MFG"):
++            from .platform_client import NativePlatformError
++            raise NativePlatformError("mfg_station_only")
+         if self._service is None:
+             from .platform_workspace import NativePlatformService
+ 
+@@ -460,12 +463,11 @@ class PlatformMonitorWindow(AppMonitorWindow):
+ 
+         self.workbench_presence = WorkbenchPresence(state)
+         self.connection_settings = PlatformSettings(state)
+-        self._unlocked = False
+         self.factory_panel.plan_check = self._open_planned_sn
+         if platform_service is None:
+             platform_service = LazyPlatformService(state, factory_directory=self.factory_panel.store.directory)
+         self.platform_service = platform_service
+-        self.workstation_type = self.connection_settings.values["workstation_type"]
++        self.workstation_type = "MFG"
+         self.factory_panel.store.workstation_type = self.workstation_type
+         self.display_publisher = DisplayPublisher()
+         self.display_timer = QTimer(self)
+@@ -527,7 +529,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         self.session_clock.setInterval(10_000)
+         self.session_clock.timeout.connect(self._check_session_expiry)
+         self.session_clock.start()
+-        self._system_changed()
+         from .desktop_software_update import SoftwareUpdateDialog
+ 
+         self.update_dialog = SoftwareUpdateDialog(self)
+@@ -562,6 +563,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         outer.addLayout(layout)
+         outer.addStretch(1)
+         outer.addWidget(self.screen_button)
++        self.version_button = button("软件更新", lambda: self.update_dialog.show())
++        self.version_button.setToolTip(f"当前版本 {__version__}")
++        outer.addWidget(self.version_button)
+         outer.addWidget(self.account_button)
+         return frame
+ 
+@@ -592,16 +596,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         self.login_fields = QWidget()
+         credentials = QFormLayout(self.login_fields)
+         credentials.setContentsMargins(0, 0, 0, 0)
+-        self.login_system = combo("登录系统")
+-        self.login_system.addItem("量产测试系统", "MFG")
+-        self.login_system.addItem("研发可靠性平台", "RD")
+-        self.login_system.setCurrentIndex(self.login_system.findData(self.workstation_type))
+-        self.login_system.currentIndexChanged.connect(self._system_changed)
+-        self.username_edit = edit("平台用户名", "用户名")
++        self.username_edit = edit("平台用户名", "量产或系统管理员账号")
+         self.password_edit = edit("平台密码", "平台密码", password=True)
+         self.password_edit.returnPressed.connect(self.login)
+         self.login_button = button("登录", self.login, "primary")
+-        credentials.addRow("登录系统", self.login_system)
+         credentials.addRow("用户名", self.username_edit)
+         credentials.addRow("密码", self.password_edit)
+         credentials.addRow("", self.login_button)
+@@ -617,11 +615,12 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         settings = QFormLayout()
+         options.body_layout.addLayout(settings)
+         self.platform_url_edit = edit("平台地址", "https://平台地址:8443")
+-        self.platform_url_edit.setText(os.environ.get("RP1_PLATFORM_URL", DEFAULT_PLATFORM_URL))
++        address, certificate = self.connection_settings.connection("MFG")
++        self.platform_url_edit.setText(address)
+         settings.addRow("平台地址", self.platform_url_edit)
+         ca_row = QHBoxLayout()
+         self.ca_edit = edit("可信CA文件", "默认站点自动使用内置CA；其他地址留空使用系统信任")
+-        self.ca_edit.setText(os.environ.get("RP1_PLATFORM_CA", ""))
++        self.ca_edit.setText(certificate)
+         ca_row.addWidget(self.ca_edit, 1)
+         self.ca_button = button("选择CA", self.choose_ca)
+         ca_row.addWidget(self.ca_button)
+@@ -632,16 +631,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         self.source_id_edit.setText(self.factory_panel.store.report_settings()["station_id"]
+                                     or self.connection_settings.values["source_id"])
+         settings.addRow("上位机编号", self.source_id_edit)
+-        self.station_type = combo("工位类型")
+-        self.station_type.addItems(["MFG", "RD"])
+-        self.station_type.setCurrentText(self.connection_settings.values["workstation_type"])
+-        settings.addRow("工位类型", self.station_type)
+-        self.unlock_button = button("管理员解锁", self._unlock_station)
+-        settings.addRow(self.unlock_button)
+-        settings.addRow(button("设置管理员口令", self._change_unlock_password))
+         settings.addRow(button("保存连接设置", self._save_connection))
+-        self.version_button = button(__version__, lambda: self.update_dialog.show())
+-        settings.addRow("软件版本", self.version_button)
+         form.addRow(options)
+         self.password_box = QWidget()
+         passwords = QFormLayout(self.password_box)
+@@ -1113,11 +1103,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         needs_password = bool(user.get("must_change_password"))
+         for widget in (self.platform_url_edit, self.ca_edit, self.ca_button, self.username_edit, self.password_edit, self.login_button):
+             widget.setEnabled(idle and not self.session.get("authenticated") and not needs_password)
+-        locked = self.connection_settings.values["workstation_type"] == "MFG" and not self._unlocked
+-        self.login_system.setEnabled(idle and not user and not locked)
+-        self.login_system.setToolTip("量产工位" if locked else "退出后可切换登录系统")
+-        self.station_type.setEnabled(idle and not user and not locked)
+-        self.unlock_button.setEnabled(idle and not user and locked)
+         self.login_fields.setVisible(not user)
+         self.account_heading.setText("平台账号" if user else "登录平台")
+         self.account_button.setText((user.get("name") or user.get("display_name") or user.get("username") or "我的账号") if user else "登录平台")
+@@ -1275,7 +1260,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
+             self._set_session(session)
+         if getattr(error, "status", None) == 426:
+             self.version_button.setStyleSheet("color:#a52625;font-weight:bold")
+-            self.version_button.setText(f"{__version__} · 版本过低，暂不能上传")
++            self.version_button.setText("软件更新 · 版本过低")
+         message = getattr(error, "message", None)
+         if not isinstance(message, str) or not message:
+             message = "平台操作未确认成功，请核对配置或刷新台账后重试。"
+@@ -1310,48 +1295,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
+             self.platform_notice.setText("已请求取消，正在等待后台任务自然结束。已送达的提交须在台账核对，不能假定已撤回。")
+             self._update_platform_actions()
+ 
+-    def _system_changed(self, *_args):
+-        system = self.login_system.currentData()
+-        url, ca = self.connection_settings.connection(system)
+-        self.platform_url_edit.setText(url)
+-        self.ca_edit.setText(ca)
+-        self.username_edit.clear()
+-        self.username_edit.setPlaceholderText("量产个人账号" if system == "MFG" else "研发账号")
+-        self.password_edit.clear()
+-        self.login_button.setText("登录")
+-        self._update_platform_actions()
+-
+-    def _unlock_station(self):
+-        value, ok = QInputDialog.getText(self, "解锁量产工位", "管理员口令", QLineEdit.EchoMode.Password)
+-        if ok and self.connection_settings.unlock(value):
+-            self._unlocked = True
+-            self._update_platform_actions()
+-        elif ok:
+-            self.platform_notice.setText("管理员口令校验失败。")
+-
+-    def _change_unlock_password(self):
+-        if self.session.get("authenticated"):
+-            return
+-        old = ""
+-        if self.connection_settings.values.get("unlock_hash"):
+-            old, ok = QInputDialog.getText(self, "修改管理员口令", "旧口令", QLineEdit.EchoMode.Password)
+-            if not ok:
+-                return
+-        new, ok = QInputDialog.getText(self, "设置管理员口令", "新口令", QLineEdit.EchoMode.Password)
+-        if ok:
+-            try:
+-                self.connection_settings.set_password(new, old)
+-            except ValueError as exc:
+-                self.platform_notice.setText(str(exc))
+-
+     def _save_connection(self):
+         if self.session.get("authenticated") or self.platform_worker is not None:
+             return False
+-        system = self.login_system.currentData()
+-        station = self.station_type.currentText()
+-        if self.connection_settings.values["workstation_type"] == "MFG" and not self._unlocked and (system != "MFG" or station != "MFG"):
+-            self.platform_notice.setText("量产工位需要管理员解锁。")
+-            return False
+         address = self.platform_url_edit.text().strip()
+         if address:
+             try:
+@@ -1371,11 +1317,8 @@ class PlatformMonitorWindow(AppMonitorWindow):
+             except (ValueError, BridgeError):
+                 self.platform_notice.setText("上位机编号无效，请核对设置。")
+                 return False
+-        prefix = system.lower()
+-        self.connection_settings.save(**{prefix + "_url": address,
+-                                        prefix + "_ca_file": self.ca_edit.text().strip() or None,
+-                                        "workstation_type": station, "source_id": source})
+-        self.workstation_type = self.factory_panel.store.workstation_type = station
++        self.connection_settings.save(mfg_url=address, mfg_ca_file=self.ca_edit.text().strip() or None,
++                                      workstation_type="MFG", source_id=source)
+         self._update_platform_actions()
+         return True
+ 
+@@ -1387,9 +1330,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
+     def login(self):
+         if self.platform_worker is not None:
+             return
+-        system = self.login_system.currentData()
+-        override = "RP1_MFG_URL" if system == "MFG" else "RP1_PLATFORM_URL"
+-        url = (os.environ.get(override) or self.platform_url_edit.text()).strip().rstrip("/")
++        url = (os.environ.get("RP1_MFG_URL") or self.platform_url_edit.text()).strip().rstrip("/")
+         try:
+             platform_link(url)
+         except (ValueError, TypeError):
+@@ -1398,24 +1339,22 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         username, password = self.username_edit.text().strip(), self.password_edit.text()
+         self.password_edit.clear()
+         if not username or not password:
+-            self.platform_notice.setText("请填写量产后台分配的个人账号和密码。" if system == "MFG" else "请填写研发账号和密码。")
++            self.platform_notice.setText("请填写量产个人账号或系统管理员账号及密码。")
+             return
+         source = self.source_id_edit.text().strip() or self.factory_panel.store.report_settings()["station_id"]
+         if not self._save_connection():
+             return
+         self._identity_epoch += 1
+-        ca = self.connection_settings.connection(system)[1].strip()
++        ca = self.connection_settings.connection("MFG")[1].strip()
+         if not ca and url == DEFAULT_PLATFORM_URL and not (os.environ.get("SSL_CERT_FILE") or os.environ.get("SSL_CERT_DIR")):
+             ca = str(SITE_PLATFORM_CA)
+         self._platform_url = url
+ 
+-        workstation = self.connection_settings.values["workstation_type"]
+-
+         def operation():
+             self.platform_service.operation("configure", {"url": url, "ca_file": ca or None,
+-                                                         "system": system, "workstation_type": workstation})
++                                                         "system": "MFG", "workstation_type": "MFG"})
+             fields = {"username": username, "password": password}
+-            if system == "MFG" and source:
++            if source:
+                 fields["workstation"] = source
+             return self.platform_service.operation("login", fields)
+ 
+@@ -1480,9 +1419,6 @@ class PlatformMonitorWindow(AppMonitorWindow):
+                                     current=observation(frame, online=online))
+ 
+     def _logout_loaded(self, _value):
+-        if self.workstation_type == "MFG":
+-            self._unlocked = False
+-            self.login_system.setCurrentIndex(self.login_system.findData("MFG"))
+         self.username_edit.clear()
+         self.password_edit.clear()
+         self._identity_epoch += 1
+diff --git a/src/rp1_monitor/desktop_software_update.py b/src/rp1_monitor/desktop_software_update.py
+index 22241bf..68201e8 100644
+--- a/src/rp1_monitor/desktop_software_update.py
++++ b/src/rp1_monitor/desktop_software_update.py
+@@ -74,7 +74,7 @@ class SoftwareUpdateDialog(QDialog):
+         self.status.clear()
+         self.progress.setValue(0)
+         self.about.setText(f"当前运行版本 {__version__}")
+-        self.window.version_button.setText(__version__)
++        self.window.version_button.setText("软件更新")
+         self.window.version_button.setStyleSheet("")
+ 
+     def check(self):
+@@ -104,7 +104,7 @@ class SoftwareUpdateDialog(QDialog):
+             self.details.setText(channel + "通道 · " + label)
+         blocked = value["upload_allowed"] is False
+         self.window.version_button.setStyleSheet("color:#a52625;font-weight:bold" if blocked else "")
+-        self.window.version_button.setText(f"{__version__} · " + ("版本过低，暂不能上传" if blocked else label))
++        self.window.version_button.setText("软件更新 · 版本过低" if blocked else "软件更新 · 有新版" if self.release else "软件更新")
+         cached = value["staged"]
+         cache_text = "\n".join(r["release"]["version"] for r in cached) or "无"
+         self.about.setText(f"当前运行版本 {__version__}\nMANIFEST 摘要 {value['manifest_digest']}\n上次检查 {self.last_check}\n缓存版本\n{cache_text}")
+diff --git a/src/rp1_monitor/platform_client.py b/src/rp1_monitor/platform_client.py
+index 5d337e5..3308d8e 100644
+--- a/src/rp1_monitor/platform_client.py
++++ b/src/rp1_monitor/platform_client.py
+@@ -28,6 +28,7 @@ class NativePlatformError(BridgeError):
+             "sn_plan_model_mismatch": "计划机型与已选机型不符，请核对实物。",
+             "sn_plan_invalid": "计划查询响应不完整，请重新核对。",
+             "factory_mfg_only": "工厂整机结果请登录量产测试系统上传。",
++            "mfg_station_only": "整机上位机仅支持量产岗位或系统管理员登录。",
+             "mfg_session_required": "该 SN 为量产测试，请登录量产系统。",
+             "rd_session_required": "该 SN 为研发测试，请登录研发系统。",
+             "cancelled": "操作已取消，已冻结的待传任务仍保留。",
+@@ -174,6 +175,9 @@ class PlatformSessionClient(JsonHttpClient):
+                 or not all(isinstance(item, str) for item in user["mfg_roles"])):
+             self.clear()
+             raise NativePlatformError("invalid_login_response")
++        if self.system == "MFG" and {"MFG_OPERATOR", "MFG_ADMIN"}.isdisjoint(user["mfg_roles"]):
++            self.clear()
++            raise NativePlatformError("mfg_station_only")
+         try:
+             UUID(str(user["id"]))
+         except (ValueError, TypeError, AttributeError):
+diff --git a/tests/test_desktop_platform.py b/tests/test_desktop_platform.py
+index 837139d..083a602 100644
+--- a/tests/test_desktop_platform.py
++++ b/tests/test_desktop_platform.py
+@@ -264,7 +264,7 @@ def test_fixed_site_ca_and_explicit_overrides(app, ui, monkeypatch, address, ca,
+     window.login()
+     wait_for(app, lambda: window.platform_worker is None)
+     expected_ca = ca or (str(SITE_PLATFORM_CA) if address == DEFAULT_PLATFORM_URL and not system_ca else None)
+-    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "RD", "workstation_type": "RD"})
++    assert service.calls[0] == ("configure", {"url": address, "ca_file": expected_ca, "system": "MFG", "workstation_type": "MFG"})
+     if expected_ca == str(SITE_PLATFORM_CA):
+         context = ssl.create_default_context(cafile=expected_ca)
+         assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+diff --git a/tests/test_desktop_platform_mfg.py b/tests/test_desktop_platform_mfg.py
+index b1ea043..1abb75e 100644
+--- a/tests/test_desktop_platform_mfg.py
++++ b/tests/test_desktop_platform_mfg.py
+@@ -23,7 +23,7 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):
+     try:
+         assert not w.username_edit.isVisible()
+         w.account_button.click()
+-        assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
++        assert w.username_edit.isVisible() and w.password_edit.isVisible()
+         w.login()
+         assert not service.calls and "个人账号" in w.platform_notice.text()
+         w.username_edit.setText("test-operator")
+@@ -39,16 +39,15 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):
+         w.logout()
+         wait_for(app, lambda: w.platform_worker is None)
+         assert not w.username_edit.text() and not w.session["authenticated"]
+-        monkeypatch.setattr("rp1_monitor.desktop_platform.QInputDialog.getText", lambda *a: ("test-only-phrase", True))
+-        w._unlock_station()
+-        assert w.login_system.isEnabled()
+-        w.login_system.setCurrentIndex(1)
+-        assert not w.password_edit.isHidden()
++        assert w.version_button.isVisible() and w.version_button.text() == "软件更新"
++        w.version_button.click()
++        assert w.update_dialog.isVisible()
++        w.update_dialog.close()
+         w._set_session({**service.login_session, "system": "MFG", "expires_at":
+                         (datetime.now(timezone.utc) + timedelta(hours=11, minutes=43)).isoformat(),
+                         "user": {**service.login_session["user"], "name": "合成用户"}})
+         assert "量产测试系统 · 合成用户 · 测试执行员 · 剩余 11:" in w.account_label.text()
+-        assert w.research_nav.isHidden() and not w.login_system.isEnabled()
++        assert w.research_nav.isHidden()
+     finally:
+         w.close()
+         w.deleteLater()
+diff --git a/tests/test_platform_client_mfg.py b/tests/test_platform_client_mfg.py
+index 6d63ed7..87a17a2 100644
+--- a/tests/test_platform_client_mfg.py
++++ b/tests/test_platform_client_mfg.py
+@@ -27,10 +27,12 @@ def test_login_permissions_headers_presence(tmp_path):
+         assert app.state.presence["source_id"] == "TEST-PC"
+         assert app.state.presence["workstation_type"] == "RD" and app.state.presence["software_version"] == __version__
+         app.state.user["mfg_roles"] = ["MFG_QA"]
+-        assert not client.current_me()["can_submit_factory"]
++        with pytest.raises(NativePlatformError, match="mfg_station_only"):
++            client.current_me()
++        assert not client.cookies and not client.session()["authenticated"]
+         app.state.user["system"] = "RD"
+         with pytest.raises(NativePlatformError, match="invalid_login_response"):
+-            client.current_me()
++            client.login(**app.state.account)
+         assert not client.cookies and not client.session()["authenticated"]
+         assert all(ver == __version__ and "/feishu/" not in path and "/desktop/token" not in path
+                    for _, path, ver in app.state.calls)
 -- 
 2.43.0
 
