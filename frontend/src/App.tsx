@@ -102,7 +102,6 @@ function WorkspaceApp() {
     if (factoryOnly) {
       const allowed: View[] = [...outgoingViews, "factory", "home", "archive", "archives", "curves", "account"];
       if (session?.user.role === "SYSTEM_ADMIN") allowed.push("import", "admin");
-      if (session?.user.role === "FACTORY_REVIEWER") allowed.push("admin");
       if (!allowed.includes(requestedLocation.view) || requestedLocation.domain !== "FACTORY" && requestedLocation.view !== "factory" && !isOutgoingView(requestedLocation.view)) {
         return { view: "outgoing", domain: "FACTORY", kind: "WHOLE_MACHINE", id: null, part: null };
       }

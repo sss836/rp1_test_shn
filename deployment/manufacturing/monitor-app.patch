@@ -1,7 +1,7 @@
 From 326fd6a3b1791fea8ee2afc9cb205065590cf574 Mon Sep 17 00:00:00 2001
 From: Codex <codex@localhost>
 Date: Tue, 1 Dec 2026 11:11:18 +0800
-Subject: [PATCH] Share authenticated factory station snapshots every five
+Subject: [PATCH 1/2] Share authenticated factory station snapshots every five
  minutes
 
 ---
@@ -323,6 +323,339 @@ index 3cb06a9..6d63ed7 100644
  def test_new_errors_have_actionable_messages():
      for code in ("password_login_disabled", "review_in_feishu_only", "simulated_not_accepted",
                   "upload_version_too_old", "sn_domain_mismatch", "idempotency_conflict"):
+-- 
+2.43.0
+
+
+From ca45ac68476e3ac36ea38c59a0975a661fe6aaa1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 1 Dec 2026 11:48:37 +0800
+Subject: [PATCH 2/2] Simplify the native workstation header and move sign-in
+ into an account dialog
+
+---
+ pyproject.toml                      |   2 +-
+ src/rp1_monitor/__init__.py         |   2 +-
+ src/rp1_monitor/app_shell.py        |   1 +
+ src/rp1_monitor/desktop_platform.py | 128 ++++++++++++++++------------
+ tests/test_desktop_platform.py      |  14 +--
+ tests/test_desktop_platform_mfg.py  |   2 +
+ 6 files changed, 87 insertions(+), 62 deletions(-)
+
+diff --git a/pyproject.toml b/pyproject.toml
+index a767474..8df6964 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "rp1-monitor-pc"
+-version = "0.4.6+20261201.1"
++version = "0.4.6+20261201.2"
+ description = "PC monitor, relay, dashboard, PostgreSQL and AI diagnostics"
+ requires-python = ">=3.10"
+ dependencies = ["pydantic>=2.10,<3", "httpx>=0.27,<1", "websockets>=15,<16", "PyYAML>=6,<7"]
+diff --git a/src/rp1_monitor/__init__.py b/src/rp1_monitor/__init__.py
+index 2881c96..e874e77 100644
+--- a/src/rp1_monitor/__init__.py
++++ b/src/rp1_monitor/__init__.py
+@@ -1,3 +1,3 @@
+ """RP1 read-only whole-robot monitoring."""
+ 
+-__version__ = "0.4.6+20261201.1"
++__version__ = "0.4.6+20261201.2"
+diff --git a/src/rp1_monitor/app_shell.py b/src/rp1_monitor/app_shell.py
+index e061397..4db98cb 100644
+--- a/src/rp1_monitor/app_shell.py
++++ b/src/rp1_monitor/app_shell.py
+@@ -287,6 +287,7 @@ class AppMonitorWindow(MonitorWindow):
+         switch.setObjectName("secondary")
+         switch.clicked.connect(self.open_settings)
+         context_row.addWidget(switch)
++        self.device_actions = context_row
+         body.addWidget(device_context)
+         self.app_title = label("整机概览", "pageTitle")
+         body.addWidget(self.app_title)
+diff --git a/src/rp1_monitor/desktop_platform.py b/src/rp1_monitor/desktop_platform.py
+index 4a74492..18fd2f2 100644
+--- a/src/rp1_monitor/desktop_platform.py
++++ b/src/rp1_monitor/desktop_platform.py
+@@ -323,6 +323,15 @@ def field(title, widget):
+     return box
+ 
+ 
++class PlatformNotice(QLabel):
++    changed = Signal(str)
++
++    def setText(self, value):
++        super().setText(value)
++        self.setVisible(bool(value))
++        self.changed.emit(value)
++
++
+ class Disclosure(QWidget):
+     def __init__(self, title):
+         super().__init__()
+@@ -473,7 +482,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         layout.setContentsMargins(12, 8, 12, 9)
+         layout.setSpacing(7)
+         layout.addWidget(self._build_header())
+-        self.platform_notice = text("本地工作台可直接连接、测试与保存。需要查询或提交平台数据时，再在顶栏登录。", "platformNotice")
++        self.platform_notice = PlatformNotice()
++        self.platform_notice.setObjectName("platformNotice")
++        self.platform_notice.setWordWrap(True)
++        self.platform_notice.hide()
+         self.platform_notice.setAccessibleName("平台操作状态")
+         layout.addWidget(self.platform_notice)
+         self.display_notice = text("", "cardHint")
+@@ -482,12 +494,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         self.platform_stack = CurrentPageStack()
+         self.login_page = self._build_login()
+         self.account_dialog = QDialog(self)
+-        self.account_dialog.setWindowTitle("平台连接设置")
++        self.account_dialog.setWindowTitle("平台账号")
+         self.account_dialog.setModal(False)
+         self.account_dialog.resize(780, 620)
+         settings_layout = QVBoxLayout(self.account_dialog)
+         settings_layout.addWidget(self.login_page, 1)
+         settings_close = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
++        settings_close.button(QDialogButtonBox.StandardButton.Close).setText("关闭")
+         settings_close.rejected.connect(self.account_dialog.hide)
+         settings_layout.addWidget(settings_close)
+         self.platform_stack.addWidget(self.local_workbench)
+@@ -526,40 +539,15 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         outer = QHBoxLayout(frame)
+         outer.setContentsMargins(8, 5, 8, 5)
+         outer.setSpacing(8)
+-        account = QHBoxLayout()
+-        account.setSpacing(8)
+         self.platform_mode = QComboBox(frame)
+         self.platform_mode.setAccessibleName("工作台模式")
+         for label, value in (("本地工作台", "LOCAL"), ("研发平台", "RESEARCH"), ("工厂平台", "FACTORY")):
+             self.platform_mode.addItem(label, value)
+         self.platform_mode.hide()
+         self.platform_mode.currentIndexChanged.connect(self._mode_selected)
+-        self.login_system = combo("登录系统")
+-        self.login_system.addItem("量产测试系统", "MFG")
+-        self.login_system.addItem("研发可靠性平台", "RD")
+-        self.login_system.setCurrentIndex(self.login_system.findData(self.connection_settings.values["workstation_type"]))
+-        account.addWidget(self.login_system)
+-        self.login_system.currentIndexChanged.connect(self._system_changed)
+-        self.username_edit = edit("平台用户名", "用户名")
+-        self.username_edit.setFixedWidth(112)
+-        account.addWidget(self.username_edit)
+-        self.password_edit = edit("平台密码", "平台密码", password=True)
+-        self.password_edit.setFixedWidth(112)
+-        self.password_edit.returnPressed.connect(self.login)
+-        account.addWidget(self.password_edit)
+-        self.login_button = button("登录", self.login, "primary")
+-        self.logout_button = button("退出", self.logout)
+-        account.addWidget(self.login_button)
+-        account.addWidget(self.logout_button)
+-        self.account_label = text("未登录（本地可用）", "platformAccount")
+-        self.account_label.setWordWrap(False)
+-        self.account_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+-        self.account_label.setMinimumWidth(106)
+-        account.addWidget(self.account_label, 1)
+-        self.robot_window_button = button("新开机器人测试窗口", self.open_robot_window)
+-        account.addWidget(self.robot_window_button)
+-        self.account_button = button("连接设置", self.open_account)
+-        account.addWidget(self.account_button)
++        self.robot_window_button = button("新开机器人窗口", self.open_robot_window)
++        self.device_actions.addWidget(self.robot_window_button)
++        self.account_button = button("登录平台", self.open_account, "primary")
+         layout = QHBoxLayout()
+         layout.setSpacing(5)
+         self.local_nav = button("本地工作台", self.open_local_workbench)
+@@ -572,10 +560,9 @@ class PlatformMonitorWindow(AppMonitorWindow):
+             layout.addWidget(item)
+         self.screen_button = button("打开大屏", self.open_bigscreen)
+         outer.addLayout(layout)
+-        outer.addLayout(account, 1)
++        outer.addStretch(1)
+         outer.addWidget(self.screen_button)
+-        self.version_button = button(__version__, lambda: self.update_dialog.show())
+-        outer.addWidget(self.version_button)
++        outer.addWidget(self.account_button)
+         return frame
+ 
+     def _mode_selected(self):
+@@ -600,14 +587,38 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         form = QFormLayout(box)
+         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+         form.setContentsMargins(30, 26, 30, 26)
+-        form.addRow(text("RP1 / RELIABILITY TEST", "eyebrow"))
+-        form.addRow(text("平台连接设置", "title"))
+-        introduction = text("量产使用后台分配的个人账号和密码。量产与研发分别保存连接地址和可信 CA，账号会话仅在内存中保留。")
+-        introduction.setMinimumHeight(48)
+-        form.addRow(introduction)
++        self.account_heading = text("登录平台", "title")
++        form.addRow(self.account_heading)
++        self.login_fields = QWidget()
++        credentials = QFormLayout(self.login_fields)
++        credentials.setContentsMargins(0, 0, 0, 0)
++        self.login_system = combo("登录系统")
++        self.login_system.addItem("量产测试系统", "MFG")
++        self.login_system.addItem("研发可靠性平台", "RD")
++        self.login_system.setCurrentIndex(self.login_system.findData(self.workstation_type))
++        self.login_system.currentIndexChanged.connect(self._system_changed)
++        self.username_edit = edit("平台用户名", "用户名")
++        self.password_edit = edit("平台密码", "平台密码", password=True)
++        self.password_edit.returnPressed.connect(self.login)
++        self.login_button = button("登录", self.login, "primary")
++        credentials.addRow("登录系统", self.login_system)
++        credentials.addRow("用户名", self.username_edit)
++        credentials.addRow("密码", self.password_edit)
++        credentials.addRow("", self.login_button)
++        form.addRow(self.login_fields)
++        self.account_label = text("未登录（本地可用）", "platformAccount")
++        form.addRow(self.account_label)
++        self.account_feedback = text("", "cardHint")
++        self.account_feedback.setWordWrap(True)
++        self.account_feedback.setAccessibleName("账号操作提示")
++        self.platform_notice.changed.connect(self.account_feedback.setText)
++        form.addRow(self.account_feedback)
++        options = Disclosure("工位连接设置")
++        settings = QFormLayout()
++        options.body_layout.addLayout(settings)
+         self.platform_url_edit = edit("平台地址", "https://平台地址:8443")
+         self.platform_url_edit.setText(os.environ.get("RP1_PLATFORM_URL", DEFAULT_PLATFORM_URL))
+-        form.addRow("平台地址", self.platform_url_edit)
++        settings.addRow("平台地址", self.platform_url_edit)
+         ca_row = QHBoxLayout()
+         self.ca_edit = edit("可信CA文件", "默认站点自动使用内置CA；其他地址留空使用系统信任")
+         self.ca_edit.setText(os.environ.get("RP1_PLATFORM_CA", ""))
+@@ -616,19 +627,22 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         ca_row.addWidget(self.ca_button)
+         certificates = Disclosure("证书设置（可选）")
+         certificates.body_layout.addLayout(ca_row)
+-        form.addRow(certificates)
++        settings.addRow(certificates)
+         self.source_id_edit = edit("上位机编号", "与结果报告工位编号一致")
+         self.source_id_edit.setText(self.factory_panel.store.report_settings()["station_id"]
+                                     or self.connection_settings.values["source_id"])
+-        form.addRow("上位机编号", self.source_id_edit)
++        settings.addRow("上位机编号", self.source_id_edit)
+         self.station_type = combo("工位类型")
+         self.station_type.addItems(["MFG", "RD"])
+         self.station_type.setCurrentText(self.connection_settings.values["workstation_type"])
+-        form.addRow("工位类型", self.station_type)
++        settings.addRow("工位类型", self.station_type)
+         self.unlock_button = button("管理员解锁", self._unlock_station)
+-        form.addRow(self.unlock_button)
+-        form.addRow(button("设置管理员口令", self._change_unlock_password))
+-        form.addRow(button("保存连接设置", self._save_connection))
++        settings.addRow(self.unlock_button)
++        settings.addRow(button("设置管理员口令", self._change_unlock_password))
++        settings.addRow(button("保存连接设置", self._save_connection))
++        self.version_button = button(__version__, lambda: self.update_dialog.show())
++        settings.addRow("软件版本", self.version_button)
++        form.addRow(options)
+         self.password_box = QWidget()
+         passwords = QFormLayout(self.password_box)
+         passwords.setContentsMargins(0, 0, 0, 0)
+@@ -645,13 +659,10 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         form.addRow(self.password_box)
+         account_actions = QHBoxLayout()
+         self.profile_button = button("核对会话", lambda: self.request("profile", {}, self._profile_loaded))
++        self.logout_button = button("退出账号", self.logout)
+         account_actions.addWidget(self.profile_button)
++        account_actions.addWidget(self.logout_button)
+         form.addRow(account_actions)
+-        self.offline_button = button("不登录，使用本地工作台", self.open_local_workbench)
+-        form.addRow(self.offline_button)
+-        footer = text("账号栏显示平台返回的会话有效期。到期后请重新登录，本地采集和记录可继续。")
+-        footer.setMinimumHeight(54)
+-        form.addRow(footer)
+         outer.addWidget(box, alignment=Qt.AlignmentFlag.AlignHCenter)
+         outer.addStretch()
+         scroll.setWidget(content)
+@@ -1107,11 +1118,18 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         self.login_system.setToolTip("量产工位" if locked else "退出后可切换登录系统")
+         self.station_type.setEnabled(idle and not user and not locked)
+         self.unlock_button.setEnabled(idle and not user and locked)
+-        self.research_nav.setVisible(self.session.get("system") != "MFG" or not valid)
++        self.login_fields.setVisible(not user)
++        self.account_heading.setText("平台账号" if user else "登录平台")
++        self.account_button.setText((user.get("name") or user.get("display_name") or user.get("username") or "我的账号") if user else "登录平台")
++        self.account_label.setVisible(bool(user))
++        self.logout_button.setVisible(bool(user))
++        self.profile_button.setVisible(bool(user) and not needs_password)
++        self.screen_button.setVisible(valid)
++        self.research_nav.setVisible(valid and self.session.get("system") != "MFG" and user.get("role") != "FACTORY_REVIEWER")
++        self.factory_nav.setVisible(valid and self.session.get("system") != "RD")
+         self.password_box.setEnabled(idle)
+         self.profile_button.setEnabled(idle and bool(user))
+         self.logout_button.setEnabled(idle and bool(user))
+-        self.offline_button.setEnabled(idle)
+         self.offline_history.setEnabled(idle)
+         self.account_button.setEnabled(idle)
+         self.local_nav.setEnabled(not self._platform_closing)
+@@ -1412,7 +1430,7 @@ class PlatformMonitorWindow(AppMonitorWindow):
+         if not self._valid_session():
+             self.platform_notice.setText("平台未返回有效会话，请重新登录。")
+             return
+-        self.platform_notice.setText("已登录量产测试系统。" if self.session.get("system") == "MFG" else "已登录研发可靠性平台。")
++        self.platform_notice.setText("")
+         if self.session.get("system") == "MFG" or user.get("role") == "FACTORY_REVIEWER":
+             self.domain = "FACTORY"
+         self.account_dialog.hide()
+@@ -1500,9 +1518,13 @@ class PlatformMonitorWindow(AppMonitorWindow):
+             self.platform_notice.setText("平台会话已到期，请重新登录。已开始的本地采集、记录和控制不受影响。")
+ 
+     def open_account(self):
++        if not self.session.get("authenticated"):
++            self.account_feedback.clear()
+         self.account_dialog.show()
+         self.account_dialog.raise_()
+         self.account_dialog.activateWindow()
++        if not self.session.get("authenticated"):
++            self.username_edit.setFocus()
+         self._update_platform_actions()
+ 
+     def choose_ca(self):
+diff --git a/tests/test_desktop_platform.py b/tests/test_desktop_platform.py
+index 8a38439..837139d 100644
+--- a/tests/test_desktop_platform.py
++++ b/tests/test_desktop_platform.py
+@@ -430,17 +430,17 @@ def test_startup_is_full_local_and_platform_login_is_optional(ui):
+     assert window.reader is None
+     assert not window.station_url
+     assert window.account_label.text() == "未登录（本地可用）"
+-    assert window.username_edit.isVisible() and window.password_edit.isVisible()
++    assert not window.username_edit.isVisible() and not window.password_edit.isVisible()
+     assert not window.account_dialog.isVisible()
+     assert window.platform_mode.currentData() == "LOCAL"
+-    window.research_nav.click()
+-    assert window.platform_stack.currentWidget() is window.local_workbench
+-    assert "顶栏登录" in window.platform_notice.text()
+-    assert not window.research_nav.isChecked()
+-    window.open_account()
++    assert window.research_nav.isHidden() and window.factory_nav.isHidden()
++    assert window.robot_window_button.isVisible() and window.screen_button.isHidden()
++    window.account_button.click()
+     assert window.account_dialog.isVisible() and not window.account_dialog.isModal()
++    assert window.username_edit.isVisible() and window.password_edit.isVisible()
++    assert window.logout_button.isHidden()
+     assert window.platform_stack.currentWidget() is window.local_workbench
+-    window.offline_button.click()
++    window.account_dialog.reject()
+     assert window.platform_stack.currentWidget() is window.local_workbench
+     assert not window.account_dialog.isVisible()
+ 
+diff --git a/tests/test_desktop_platform_mfg.py b/tests/test_desktop_platform_mfg.py
+index 1bcd312..b1ea043 100644
+--- a/tests/test_desktop_platform_mfg.py
++++ b/tests/test_desktop_platform_mfg.py
+@@ -21,6 +21,8 @@ def test_station_lock_and_personal_password_login(app, tmp_path, monkeypatch):
+                               platform_state_directory=state, factory_directory=tmp_path / "factory")
+     w.show()
+     try:
++        assert not w.username_edit.isVisible()
++        w.account_button.click()
+         assert not w.login_system.isEnabled() and w.username_edit.isVisible() and w.password_edit.isVisible()
+         w.login()
+         assert not service.calls and "个人账号" in w.platform_notice.text()
 -- 
 2.43.0
 

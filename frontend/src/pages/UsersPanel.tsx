@@ -92,7 +92,7 @@ export function UsersPanel({ standalone = false }: { standalone?: boolean }) {
   const rows = query.data?.filter(user => (!standalone || scopeOf(user.role) === "factory") && user.kind === kind && (!people || scope === "all" || scopeOf(user.role) === scope));
   const Title = standalone ? "h1" : "h2";
   function open(next: Action) { setNotice(""); setAction(next); }
-  return <section className="account-directory" aria-labelledby="account-directory-title">
+  return <section className={standalone ? "account-directory factory-accounts" : "account-directory"} aria-labelledby="account-directory-title">
     <header className="account-heading"><div><Title id="account-directory-title" data-page-heading={standalone || undefined} tabIndex={-1}>用户管理</Title>
       <p>{standalone ? "量产测试管理员与量产测试执行者" : "管理工厂端和研发端的账号与访问权限。"}</p></div>
       <button className="account-primary" onClick={() => open({ type: "create" })}><Plus size={17} aria-hidden="true" />新建账号</button></header>
@@ -109,13 +109,13 @@ export function UsersPanel({ standalone = false }: { standalone?: boolean }) {
       {query.error && <p className="account-empty" role="alert">{query.error.message} <button onClick={() => void query.refetch()}>重新读取</button></p>}
       {query.isPending && <p className="account-empty" role="status">正在读取账号…</p>}
       {rows && (rows.length === 0 ? <p className="account-empty">当前条件下没有账号。</p> :
-        <table className="account-table"><thead><tr>{["账号", "访问范围", "角色", "状态", "操作"].map(name => <th scope="col" key={name}>{name}</th>)}</tr></thead>
+        <table className="account-table"><thead><tr>{(standalone ? ["账号", "岗位", "状态", "操作"] : ["账号", "访问范围", "角色", "状态", "操作"]).map(name => <th scope="col" key={name}>{name}</th>)}</tr></thead>
           <tbody>{rows.map(user => {
             const own = user.id === session?.user.id;
             const scopeKey = scopeOf(user.role);
             return <tr key={user.id}><th scope="row"><strong>{user.display_name}</strong>{user.display_name !== user.username && <small>{user.username}</small>}</th>
-              <td data-label="访问范围"><span className={'account-scope ' + (people ? scopeKey : '')}>{people ? scopes[scopeKey] : "服务接口"}</span></td>
-              <td data-label="角色">{roleLabels[user.role]}</td>
+              {!standalone && <td data-label="访问范围"><span className={'account-scope ' + (people ? scopeKey : '')}>{people ? scopes[scopeKey] : "服务接口"}</span></td>}
+              <td data-label={standalone ? "岗位" : "角色"}>{roleLabels[user.role]}</td>
               <td data-label="状态"><span className={'account-state ' + (user.enabled ? 'enabled' : '')}>{user.enabled ? "已启用" : "已停用"}</span>
                 {people && user.enabled && user.must_change_password && <small>首次登录待改密</small>}</td>
               <td data-label="操作">{own ? <span className="account-muted">当前账号</span> : !user.enabled ? "—" : <div className="account-actions">

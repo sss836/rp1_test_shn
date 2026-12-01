@@ -174,8 +174,6 @@ app.include_router(hmi_presence.router)
 app.include_router(whole_machine_presence.router)
 app.include_router(factory_monitor.router)
 app.include_router(factory_robots.router)
-from app.api.routes import factory_accounts
-app.include_router(factory_accounts.router)
 app.include_router(outgoing_tests.router)
 app.include_router(hmi_updates.router)
 app.include_router(motor_firmware.router)

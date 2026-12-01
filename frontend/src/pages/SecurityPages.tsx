@@ -16,7 +16,6 @@ import { accessApi, adminApi } from "../securityApi";
 import type { AccessLevel } from "../security";
 import { roleLabels } from "../security";
 
-import { FactoryAccountRequests } from "./FactoryAccountRequests";
 import { UsersPanel } from "./UsersPanel";
 
 function ErrorLine({ error }: { error: unknown }) {
@@ -149,9 +148,8 @@ type AdminTab = "pending" | "users" | "grants" | "audit";
 export function AdminWorkspace({ factory = false }: { factory?: boolean }) {
   const { session } = useAuth();
   const [tab, setTab] = useState<AdminTab>("pending");
-  if (factory && session?.user.role === "FACTORY_REVIEWER") return <FactoryAccountRequests admin={false}/>;
   if (session?.user.role !== "SYSTEM_ADMIN") return <ForbiddenState />;
-  if (factory) return <><UsersPanel standalone /><FactoryAccountRequests admin /></>;
+  if (factory) return <UsersPanel standalone />;
   return (
     <div className="admin-workspace">
       <header><div><span className="eyebrow">SECURITY ADMINISTRATION</span><h1 data-page-heading tabIndex={-1}>管理工作台</h1></div><ShieldCheck aria-hidden="true" /></header>

@@ -67,8 +67,6 @@ def factory_route_allowed(method: str, path: str) -> bool:
 
 
 def enforce_workspace(role: Role, method: str, path: str) -> None:
-    if path == "/api/v1/factory/account-requests" and role == "FACTORY_REVIEWER" and method in {"GET", "POST"}:
-        return
     if path == "/api/v1/factory/site-identity" and role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"} and method in {"GET", "POST"}:
         return
     if role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"}:

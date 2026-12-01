@@ -57,3 +57,5 @@
 }
 .factory-application { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-block: 16px; }
 .factory-application label { display: grid; gap: 4px; }
+
+.factory-accounts { max-width: 1360px; }
