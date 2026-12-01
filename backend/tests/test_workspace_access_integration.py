@@ -49,3 +49,42 @@ def test_login_and_scope_changes(environment, monkeypatch):
         assert factory.post("/api/v1/auth/login",json=dict(username=username,password="002345")).status_code == 200
         assert factory.get("/api/v1/auth/me").json()["data"]["user"]["role"] == "TEST_EXECUTOR"
         assert factory.get("/api/v1/factory/outgoing/units").status_code == 403
+
+
+def test_native_roles_account_application_and_csrf(environment, monkeypatch):
+    from test_hmi_presence_integration import PASSWORD
+
+    _engine, users = environment
+    monkeypatch.setattr(get_settings(), "mfg_site_integrated", True)
+    request_path = "/api/v1/factory/account-requests"
+    identity = "/api/v1/factory/site-identity"
+    manager = "manager-" + uuid4().hex[:12]
+    executor = "operator-" + uuid4().hex[:12]
+    with signed_in(users["admin"]) as admin, TestClient(app, client=("127.0.0.1", 50200)) as native:
+        native.headers["X-RP1-System"] = "MFG"
+        def login(username, password):
+            return native.post("/api/v1/auth/login", json={"username": username, "password": password, "workstation": "PC-QA"})
+        assert login(users["first"], PASSWORD).status_code == 403
+        assert login(users["admin"], PASSWORD).json()["data"]["user"]["mfg_roles"] == ["MFG_ADMIN"]
+        admin.post("/api/v1/admin/users", json=dict(username=manager, display_name=manager, role="FACTORY_REVIEWER",
+                                                    password="001234", must_change_password=True)).raise_for_status()
+        assert login(manager, "001234").json()["data"]["user"]["mfg_roles"] == ["MFG_ADMIN"]
+        native.headers["X-CSRF-Token"] = native.cookies["rp1_csrf"]
+        assert native.get(identity).status_code == 403
+        native.post("/api/v1/auth/change-password", json=dict(current_password="001234", new_password="002345")).raise_for_status()
+        native.get(identity).raise_for_status()
+        fields = dict(username=executor, display_name=executor, role="FACTORY_VIEWER", reason="上岗")
+        app_id = native.post(request_path, json=fields).json()["data"]["id"]
+        assert native.post(request_path, json=fields).status_code == 409
+        decision = request_path + "/" + app_id + "/decision"
+        approve = dict(status="APPROVED", reason="批准开户", password="123456")
+        assert native.post(decision, json=approve).status_code == 403
+        admin.post(decision, json=approve).raise_for_status()
+        assert admin.post(decision, json=approve).status_code == 409
+        assert login(executor, "123456").json()["data"]["user"]["mfg_roles"] == ["MFG_OPERATOR"]
+        native.headers["X-CSRF-Token"] = native.cookies["rp1_csrf"]
+        native.post("/api/v1/auth/change-password", json=dict(current_password="123456", new_password="123457")).raise_for_status()
+        assert native.post(identity).json()["data"]["mfg_roles"] == ["MFG_OPERATOR"]
+        assert native.get(request_path).status_code == 403
+        del native.headers["X-CSRF-Token"]
+        assert native.post(identity).status_code == 403

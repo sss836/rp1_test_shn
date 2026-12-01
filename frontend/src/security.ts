@@ -74,8 +74,8 @@ export const roleLabels: Record<Role, string> = {
   VIEWER: "研发查看者",
   TEST_EXECUTOR: "研发执行员",
   SYSTEM_ADMIN: "系统管理员",
-  FACTORY_VIEWER: "工厂查看者",
-  FACTORY_REVIEWER: "工厂审批员"
+  FACTORY_VIEWER: "量产测试执行者",
+  FACTORY_REVIEWER: "量产测试管理员"
 };
 
 export const capabilities: Record<Role, { view: boolean; edit: boolean; admin: boolean }> = {

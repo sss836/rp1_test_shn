@@ -70,8 +70,21 @@ const targetParts = new Set<TargetPartCode>([
   "ARM", "SARM", "LEG", "SLEG", "SYS", "UPPER", "LOWER", "WAISTHIP", "CHEST", "HEAD", "BAT"
 ]);
 
-export function readLocation(search = window.location.search): LocationState {
+export function readLocation(search = window.location.search, pathname = globalThis.location?.pathname ?? "/"): LocationState {
   const params = new URLSearchParams(search);
+  if (!params.has("view")) {
+    const native = /^\/(units|archives)(?:\/([^/]+))?\/?$/.exec(pathname);
+    if (native) {
+      let id: string | null = null;
+      try {
+        id = native[2] ? decodeURIComponent(native[2]) : null;
+      } catch {
+        // An invalid identifier opens the list.
+      }
+      return {view: native[1] === "units" ? "outgoing-units" : "outgoing-results",
+        kind: "WHOLE_MACHINE", domain: "FACTORY", id, part: null};
+    }
+  }
   const candidate = params.get("view") as View | null;
   const requestedDomain = params.get("domain");
   const requestedPart = params.get("part") as TargetPartCode | null;

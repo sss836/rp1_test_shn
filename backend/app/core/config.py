@@ -32,6 +32,7 @@ class Settings(BaseSettings):
         "http://localhost:5173",
         "http://localhost:8088",
     ]
+    mfg_site_integrated: bool = False
     mfg_reader_origin: str = "https://mfg-test.roboparty.com"
     mfg_reader_credentials_file: str = ""
     mfg_reader_ca_file: str = ""

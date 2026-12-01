@@ -14,6 +14,7 @@ AccessRequestStatus = Literal["PENDING", "APPROVED", "REJECTED", "CANCELLED"]
 
 
 class LoginRequest(BaseModel):
+    workstation: str | None = Field(default=None, max_length=100)
     username: str = Field(min_length=1, max_length=128)
     password: str = Field(min_length=1, max_length=1024)
 

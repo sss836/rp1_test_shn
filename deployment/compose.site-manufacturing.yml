@@ -1,0 +1,52 @@
+# Separate compose project. Only the site's existing TLS gateway is published.
+x-manufacturing: &manufacturing
+  image: rp1-shn-mfg:3.0.24-mfg1
+  env_file: ${MFG_SITE_CONFIG_DIR:?required}/service.env
+  volumes:
+    - factory-files:/var/lib/rp1-mfg
+  depends_on:
+    db:
+      condition: service_healthy
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: mfg
+      POSTGRES_DB: manufacturing
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    volumes: [factory-db:/var/lib/postgresql/data]
+    networks: [private]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-U", "mfg", "-d", "manufacturing"]
+      interval: 4s
+      timeout: 3s
+      retries: 15
+  mfg-api:
+    <<: *manufacturing
+    restart: unless-stopped
+    command: ["uvicorn", "app.site_gateway:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    networks: [private, site]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz', timeout=3).read()"]
+      interval: 10s
+      timeout: 5s
+      retries: 8
+  projection:
+    <<: *manufacturing
+    restart: unless-stopped
+    command: ["python", "-m", "app.workers.site_projection"]
+    networks: [private]
+networks:
+  private:
+    internal: true
+  site:
+    external: true
+    name: ${MFG_SITE_NETWORK:-rp1-pc3_default}
+volumes:
+  factory-db: {}
+  factory-files: {}
+secrets:
+  db_password:
+    file: ${MFG_SITE_CONFIG_DIR:?required}/db_password

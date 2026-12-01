@@ -225,7 +225,7 @@ def test_login_sets_strict_http_only_session_and_csrf_cookies(monkeypatch):
         principal=principal,
     )
     monkeypatch.setattr(auth_routes, "get_settings", lambda: settings)
-    monkeypatch.setattr(AuthService, "login", lambda self, *args: grant)
+    monkeypatch.setattr(AuthService, "login", lambda self, *args, **kwargs: grant)
     app = _api_error_app()
     app.include_router(auth_routes.router)
     app.dependency_overrides[get_public_db] = FakeSession

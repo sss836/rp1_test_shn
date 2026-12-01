@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from fastapi.responses import JSONResponse
 from fastapi import APIRouter, Request, Response, status
 
 from app.core.auth import RequestActorDep
@@ -25,6 +26,13 @@ from app.services.auth import (
 
 
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
+
+
+def factory_identity(user):
+    roles = {"SYSTEM_ADMIN": "MFG_ADMIN", "FACTORY_REVIEWER": "MFG_ADMIN", "FACTORY_VIEWER": "MFG_OPERATOR"}
+    if user.kind != "HUMAN" or user.role not in roles:
+        raise ApiError(403, "factory_scope_required", "需要工厂账号。")
+    return {**user.model_dump(mode="json"), "system": "MFG", "password_change_supported": True, "name": user.display_name, "mfg_roles": [roles[user.role]]}
 
 
 def _user_from_actor(actor: RequestActorDep) -> UserView:
@@ -59,6 +67,7 @@ def login(
     session: PublicDbSession,
 ) -> DataEnvelope[LoginResponse]:
     settings = get_settings()
+    factory_client = settings.mfg_site_integrated and (request.headers.get("X-RP1-System") == "MFG" or payload.workstation is not None)
     service = AuthService(settings, SecurityRepository(session))
     try:
         grant = service.login(
@@ -66,6 +75,7 @@ def login(
             payload.password,
             str(getattr(request.state, "request_id", "")),
             request.client.host if request.client else None,
+            factory_client=factory_client,
         )
     except InvalidCredentialsError as exc:
         raise ApiError(
@@ -74,6 +84,12 @@ def login(
             "用户名或密码错误。",
         ) from exc
 
+    if factory_client:
+        response = JSONResponse({"data": {"user": factory_identity(grant.principal.user_view()), "expires_at": grant.expires_at.isoformat()}})
+        response.set_cookie("rp1_mfg_client", "1", httponly=True, secure=settings.secure_auth_cookie,
+                            samesite="strict", path="/", max_age=settings.auth_browser_session_hours * 3600)
+    else:
+        response.delete_cookie("rp1_mfg_client", path="/")
     response.delete_cookie("rp1_showcase",path="/")
     max_age = settings.auth_browser_session_hours * 3600
     response.set_cookie(
@@ -94,6 +110,8 @@ def login(
         samesite="strict",
         path="/",
     )
+    if factory_client:
+        return response
     return DataEnvelope(
         data=LoginResponse(
             user=grant.principal.user_view(),
@@ -103,7 +121,10 @@ def login(
 
 
 @router.get("/me", response_model=DataEnvelope[MeResponse])
-def me(actor: RequestActorDep, session: DbSession) -> DataEnvelope[MeResponse]:
+def me(request: Request, actor: RequestActorDep, session: DbSession) -> DataEnvelope[MeResponse]:
+    if get_settings().mfg_site_integrated and (request.headers.get("X-RP1-System") == "MFG" or request.cookies.get("rp1_mfg_client") == "1"):
+        return JSONResponse({"data": {"user": factory_identity(_user_from_actor(actor)), "expires_at": actor.expires_at.isoformat() if actor.expires_at else None}})
+
     access = [
         _campaign_access(row)
         for row in ([] if actor.role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"} else SecurityRepository(session).current_campaign_access())
@@ -160,6 +181,7 @@ def logout(
             actor.request_id,
             actor.source_ip,
         )
+    response.delete_cookie("rp1_mfg_client", path="/")
     response.delete_cookie(settings.auth_cookie_name, path="/")
     response.delete_cookie(settings.auth_csrf_cookie_name, path="/")
     response.status_code = status.HTTP_204_NO_CONTENT

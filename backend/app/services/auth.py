@@ -82,6 +82,7 @@ class AuthService:
         password: str,
         request_id: str,
         source_ip: str | None,
+        factory_client: bool = False,
     ) -> SessionGrant:
         normalized = username.strip().lower()
         row = self.repository.lookup_login_credential(normalized)
@@ -103,6 +104,9 @@ class AuthService:
             raise InvalidCredentialsError
 
         assert row is not None
+        if factory_client and row["role"] not in {"SYSTEM_ADMIN", "FACTORY_REVIEWER", "FACTORY_VIEWER"}:
+            from app.core.errors import ApiError
+            raise ApiError(403, "factory_scope_required", "请使用工厂账号登录量产上位机。")
         user_id = UUID(str(row["user_public_id"]))
         rehash = (
             self.password_hasher.hash(password)

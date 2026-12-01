@@ -1,10 +1,11 @@
 """Read the manufacturing service using its own viewer session."""
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 import json
 from pathlib import Path
 import ssl
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 from urllib.parse import urlsplit
 
 import httpx
@@ -13,9 +14,13 @@ from app.core.config import get_settings
 from app.core.errors import ApiError
 
 
+site_token = ContextVar("site_token", default="")
+
+
 class ManufacturingReader:
     def __init__(self):
         self._lock = Lock()
+        self._site_reads = BoundedSemaphore(8)
         self._token = ""
         self._expires = 0.0
 
@@ -45,6 +50,25 @@ class ManufacturingReader:
     @contextmanager
     def stream(self, path, params=None):
         settings = get_settings()
+        if settings.mfg_site_integrated:
+            token = site_token.get()
+            if not token:
+                raise ApiError(401, "login_required", "请登录工厂端。")
+            if not self._site_reads.acquire(blocking=False):
+                raise ApiError(503, "mfg_busy", "量产查询繁忙，请稍后刷新。")
+            try:
+                with httpx.Client(base_url="http://mfg-api:8000", timeout=12, trust_env=False,
+                                  cookies={"rp1_session": token}) as client:
+                    with client.stream("GET", path, params=params) as response:
+                        if not response.is_success:
+                            code = response.status_code if response.status_code in (401, 403, 404, 422) else 502
+                            raise ApiError(code, "mfg_read_failed", "工厂记录暂不可读，请核对账号或记录。")
+                        yield response
+                        return
+            except httpx.HTTPError as exc:
+                raise ApiError(502, "mfg_unavailable", "量产服务连接异常，请稍后重试。") from exc
+            finally:
+                self._site_reads.release()
         if not settings.mfg_reader_credentials_file:
             raise ApiError(503, "mfg_unconfigured", "尚未配置量产结果数据源。")
         origin = urlsplit(settings.mfg_reader_origin)

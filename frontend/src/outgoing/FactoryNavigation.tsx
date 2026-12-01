@@ -20,7 +20,7 @@ export function FactoryNavigation({ view, user, navigate, choose, logout, busy }
       <div key={key}>{(index === 0 || index === 4) && <small>{index === 0 ? "整机出厂检验" : "平台工厂记录"}</small>}
         <button type="button" onClick={() => navigate(key)} aria-current={selected === key ? "page" : undefined}><Icon/>{label}</button></div>)}</nav>
     <div className="mfg-account"><button onClick={() => navigate("account")}><UserRound/><span>{user.display_name}<small>{roleLabels[user.role]}</small></span></button>
-      {user.role === "SYSTEM_ADMIN" && <button onClick={() => navigate("admin")}><ShieldCheck/>用户管理</button>}
+      {["SYSTEM_ADMIN", "FACTORY_REVIEWER"].includes(user.role) && <button aria-current={view === "admin" ? "page" : undefined} onClick={() => navigate("admin")}><ShieldCheck/>{user.role === "SYSTEM_ADMIN" ? "用户管理" : "账号申请"}</button>}
       <button onClick={choose}><ArrowLeftRight/>切换工作端</button><button disabled={busy} onClick={logout}><LogOut/>退出账号</button></div>
   </aside>;
 }

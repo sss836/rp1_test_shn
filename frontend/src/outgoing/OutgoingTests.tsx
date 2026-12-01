@@ -29,9 +29,9 @@ function Badge({value}:{value?:string}) {
   const tone = ["HAS_FAIL","REJECTED","不通过","FAILED"].includes(value ?? "") ? "bad" : ["ALL_PASS","通过","APPROVED","RELEASED","READY"].includes(value ?? "") ? "good" : ["PENDING","PENDING_REVIEW","RELEASE_PENDING"].includes(value ?? "") ? "pending" : "";
   return <span className={"out-badge "+tone}>{label(value)}</span>;
 }
-function useRead<T>(path:string) {
+function useRead<T>(path:string, refresh: number | false = false) {
   const {session}=useAuth();
-  return useQuery({queryKey:["outgoing",session?.user.id,path],queryFn:({signal})=>apiRequest<T>(root+path,{signal,timeoutMs:20000}),retry:false,staleTime:0,gcTime:0});
+  return useQuery({queryKey:["outgoing",session?.user.id,path],queryFn:({signal})=>apiRequest<T>(root+path,{signal,timeoutMs:20000}),retry:false,refetchInterval:refresh,staleTime:0,gcTime:0});
 }
 function Read<T>({query,children}:{query:UseQueryResult<T>;children:(data:T)=>ReactNode}) {
   if(query.error instanceof ApiError && query.error.code==="mfg_unconfigured")return <section role="status"><h2>量产数据源待接入</h2><p>配置量产只读账号后，这里将显示整机记录与报告。出厂检验目录和平台工厂测试可继续使用。</p><button onClick={()=>void query.refetch()}>重新读取</button></section>;
@@ -83,10 +83,25 @@ function Records({mode,navigate,compact=false}:{mode:"units"|"archives";navigate
       {cursors.length>0 && <button onClick={()=>setCursors(c=>c.slice(0,-1))}>上一页</button>}{page.next_cursor && <button onClick={()=>setCursors(c=>[...c,page.next_cursor!])}>下一页</button>}</>}</div></>}</Read></section>;
 }
 function OverviewPage({navigate}:{navigate:Navigate}) {
-  const query=useRead<Overview>("/overview");
+  const query=useRead<Overview>("/overview", 30_000);
   return <><PageTitle eyebrow="FACTORY OVERVIEW" title="整机出厂总览" description="按整机 SN 查看出厂进度、检验结果与放行状态。"/>
     <Read query={query}>{o=><><div className="out-metrics">{[["已建档整机",o.throughput],["待审核提交",o.pending_review],["待放行整机",o.pending_release],["在线工位",o.online_stations]].map(([name,v])=><div key={name}><small>{name}</small><strong>{v}</strong></div>)}</div>{o.includes_simulated && <p>量产服务汇总包含模拟记录。</p>}</>}</Read>
+    {query.isSuccess && <StationSharing />}
     {query.isSuccess && <div className="out-overview-body"><Records mode="units" compact navigate={navigate}/><OverviewFocus navigate={navigate}/></div>}<div className="out-shortcuts"><button onClick={()=>navigate("outgoing-catalog")}>出厂检验目录 →</button><button onClick={()=>navigate("factory")}>工厂测试与现场台架 →</button></div></>;
+}
+type SharedStation = {
+  source_id: string; online: boolean; last_seen_at: string | null;
+  last_presence?: {robots?: {robot_id?: string; online?: boolean; run?: {name?: string}}[]};
+};
+function StationSharing() {
+  const query = useRead<{items: SharedStation[]}>("/stations", 30_000);
+  return <section><h2>上位机在线共享</h2><Read query={query}>{({items}) => items.length ?
+    <Table heads={["工位", "连接状态", "机器人与当前测试", "最近上报"]}>{items.map(station => {
+      const connected = station.last_presence?.robots?.filter(robot => robot.online && robot.robot_id) ?? [];
+      return <tr key={station.source_id}><td>{station.source_id}</td><td>{station.online ? "在线" : "离线"}</td>
+        <td>{station.online ? connected.map(robot => [robot.robot_id, robot.run?.name].filter(Boolean).join(" · ")).join("、") || "暂无已连接机器人" : "—"}</td>
+        <td>{station.last_seen_at ? formatDate(station.last_seen_at) : "尚未上报"}</td></tr>;
+    })}</Table> : <p>等待上位机首次连接。量产账号登录后会自动共享，之后每 5 分钟更新一次。</p>}</Read></section>;
 }
 function OverviewFocus({navigate}:{navigate:Navigate}) {
   const query = useRead<Listing<Unit>>("/units?summary_state=HAS_FAIL");

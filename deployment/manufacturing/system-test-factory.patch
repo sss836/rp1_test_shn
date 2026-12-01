@@ -1,0 +1,242 @@
+From c8b5e89cd4aeb2768bd49a5fd9277c9c0aa137b1 Mon Sep 17 00:00:00 2001
+From: Codex <codex@localhost>
+Date: Tue, 1 Dec 2026 11:11:18 +0800
+Subject: [PATCH] Integrate factory sessions and manage five-minute snapshot
+ freshness
+
+---
+ backend/app/api/routes/factory.py             |  6 ++-
+ backend/app/services/alerts.py                |  5 ++-
+ backend/app/services/dashboard.py             |  3 +-
+ backend/app/services/presence_window.py       |  9 ++++
+ backend/app/site_gateway.py                   | 36 +++++++++++++++
+ backend/app/workers/site_projection.py        | 45 +++++++++++++++++++
+ .../tests/integration/test_sharing_window.py  | 20 +++++++++
+ 7 files changed, 119 insertions(+), 5 deletions(-)
+ create mode 100644 backend/app/services/presence_window.py
+ create mode 100644 backend/app/site_gateway.py
+ create mode 100644 backend/app/workers/site_projection.py
+ create mode 100644 backend/tests/integration/test_sharing_window.py
+
+diff --git a/backend/app/api/routes/factory.py b/backend/app/api/routes/factory.py
+index 6f48f76..9a08b88 100644
+--- a/backend/app/api/routes/factory.py
++++ b/backend/app/api/routes/factory.py
+@@ -2,6 +2,7 @@ from datetime import UTC, datetime
+ from typing import Annotated, Literal
+ from uuid import UUID
+ 
++from app.services.presence_window import LEGACY_TIMEOUT, ONLINE_SQL, SHARING_INTERVAL, SHARING_TIMEOUT
+ from app.api.routes.access import Key, Operator, Reader, bounded_body
+ from app.config import settings
+ from app.core.audit import audit
+@@ -197,6 +198,7 @@ class NativeRobot(BaseModel):
+ class NativePresence(BaseModel):
+     station_name: str = Field(min_length=1, max_length=128)
+     source_id: str | None = Field(default=None, max_length=100)
++    sharing_interval_seconds: Literal[300] | None = None
+     robots: list[NativeRobot] = Field(max_length=32)
+     software_version: str | None = Field(default=None, max_length=128)
+     workstation_type: str | None = Field(default=None, max_length=64)
+@@ -229,7 +231,7 @@ def presence(conn, source, installation, name, payload, user, version, kind):
+             "source_id": source,
+             "accepted": len(payload["robots"]),
+             "as_of_at": datetime.now(UTC),
+-            "offline_after_seconds": 45,
++            "offline_after_seconds": SHARING_TIMEOUT if payload.get("sharing_interval_seconds") == SHARING_INTERVAL else LEGACY_TIMEOUT,
+         }
+     )
+ 
+@@ -271,7 +273,7 @@ def stations(request: Request, user: Reader):
+     with request.app.state.engine.connect() as conn:
+         rows = many(
+             conn,
+-            """SELECT s.*,coalesce(last_seen_at>=now()-interval '45 seconds',false) AS online,
++            f"""SELECT s.*,{ONLINE_SQL} AS online,
+             (SELECT count(*) FROM mfg_result_archives a WHERE a.source_id=s.source_id AND
+             a.submitted_at>=(date_trunc('day',now() AT TIME ZONE 'Asia/Shanghai') AT TIME ZONE 'Asia/Shanghai')) AS today_submissions,
+             (SELECT count(*) FROM mfg_result_archives a WHERE a.source_id=s.source_id AND a.status='PENDING') AS pending_reviews
+diff --git a/backend/app/services/alerts.py b/backend/app/services/alerts.py
+index 20ea653..e534da4 100644
+--- a/backend/app/services/alerts.py
++++ b/backend/app/services/alerts.py
+@@ -7,6 +7,7 @@ from zoneinfo import ZoneInfo
+ 
+ from app.config import settings
+ from app.services.business_db import enqueue, many, one, query
++from app.services.presence_window import TIMEOUT_SQL
+ from app.services.software import debian_version_compare, valid_version
+ 
+ 
+@@ -89,13 +90,13 @@ def detect(conn, now=None, *, min_version=None, free_bytes=None, backup_at=None)
+     if during_shift(now):
+         for station in many(
+             conn,
+-            """SELECT s.source_id,s.software_version,s.last_seen_at,s.last_presence->>'source_kind' AS source_kind,a.offline_since FROM mfg_stations s
++            f"""SELECT s.source_id,s.software_version,s.last_seen_at,{TIMEOUT_SQL} AS timeout_seconds,s.last_presence->>'source_kind' AS source_kind,a.offline_since FROM mfg_stations s
+                 LEFT JOIN mfg_station_alert_state a USING(source_id) WHERE s.active AND s.last_seen_at IS NOT NULL""",
+         ):
+             source = station["source_id"]
+             last = station["last_seen_at"]
+             since = station["offline_since"]
+-            offline = now - last > cutoff
++            offline = now - last > max(cutoff, timedelta(seconds=station["timeout_seconds"]))
+             if offline != bool(since):
+                 event = "card.station_offline" if offline else "card.station_online"
+                 first = last if offline else since
+diff --git a/backend/app/services/dashboard.py b/backend/app/services/dashboard.py
+index 36d6e65..0399841 100644
+--- a/backend/app/services/dashboard.py
++++ b/backend/app/services/dashboard.py
+@@ -1,4 +1,5 @@
+ from app.services.business_db import many, one, query
++from app.services.presence_window import ONLINE_SQL
+ from app.services.production import CATALOG_ROWS
+ 
+ 
+@@ -61,7 +62,7 @@ def statistics(conn, start, end, work_order):
+     )["n"]
+     metrics["online_stations"] = one(
+         conn,
+-        "SELECT count(*) AS n FROM mfg_stations WHERE last_seen_at>=now()-interval '45 seconds'",
++        f"SELECT count(*) AS n FROM mfg_stations WHERE {ONLINE_SQL}",
+     )["n"]
+     metrics["project_pass_rates"] = many(
+         conn,
+diff --git a/backend/app/services/presence_window.py b/backend/app/services/presence_window.py
+new file mode 100644
+index 0000000..8c53031
+--- /dev/null
++++ b/backend/app/services/presence_window.py
+@@ -0,0 +1,9 @@
++"""New factory desktops send a snapshot every five minutes. Legacy bridges send every ten seconds."""
++
++SHARING_INTERVAL = 300
++SHARING_TIMEOUT = 660
++LEGACY_TIMEOUT = 45
++# Only the server-recognized cadence can extend the freshness window.
++TIMEOUT_SQL = f"""CASE WHEN last_presence->>'sharing_interval_seconds'='300'
++                     THEN {SHARING_TIMEOUT} ELSE {LEGACY_TIMEOUT} END"""
++ONLINE_SQL = f"coalesce(last_seen_at >= now() - ({TIMEOUT_SQL}) * interval '1 second', false)"
+diff --git a/backend/app/site_gateway.py b/backend/app/site_gateway.py
+new file mode 100644
+index 0000000..ae790de
+--- /dev/null
++++ b/backend/app/site_gateway.py
+@@ -0,0 +1,36 @@
++"""Same-origin site deployment. Site sessions own identity and authorization on every request."""
++import httpx
++from fastapi import Request
++
++from app.core.auth import current_user
++from app.core.errors import AppError
++from app.main import app
++from app.services.business_db import query
++
++
++def site_user(request: Request):
++    cookies = {key: request.cookies[key] for key in ("rp1_session", "rp1_csrf") if key in request.cookies}
++    if not cookies.get("rp1_session"):
++        raise AppError("login_required", "请先登录大屏", 401)
++    method = "GET" if request.method in {"GET", "HEAD"} else "POST"
++    try:
++        with httpx.Client(trust_env=False, timeout=5, cookies=cookies) as client:
++            response = client.request(method, "http://api:8000/api/v1/factory/site-identity",
++                                      headers={"X-CSRF-Token": request.headers.get("X-CSRF-Token", "")})
++    except httpx.HTTPError as exc:
++        raise AppError("identity_unavailable", "工厂账号服务暂不可用", 503) from exc
++    if response.status_code in (401, 403):
++        raise AppError("factory_access_required", "请使用有效的工厂账号登录", response.status_code)
++    if response.status_code != 200:
++        raise AppError("identity_unavailable", "工厂账号服务暂不可用", 503)
++    user = response.json()["data"]
++    if method == "POST":
++        # Only create an author reference. The site remains the authority for all grants.
++        with request.app.state.engine.begin() as conn:
++            query(conn, """INSERT INTO mfg_users(id,name) VALUES(:id,:name) ON CONFLICT(id)
++                  DO UPDATE SET name=excluded.name WHERE mfg_users.name IS DISTINCT FROM excluded.name""",
++                  id=user["id"], name=user["name"])
++    return user
++
++
++app.dependency_overrides[current_user] = site_user
+diff --git a/backend/app/workers/site_projection.py b/backend/app/workers/site_projection.py
+new file mode 100644
+index 0000000..666ba5a
+--- /dev/null
++++ b/backend/app/workers/site_projection.py
+@@ -0,0 +1,45 @@
++"""Consume only local unit projections while Feishu is unconfigured at this site."""
++import logging
++import signal
++from threading import Event
++
++from sqlalchemy import create_engine
++
++from app.config import settings
++from app.core.logging import configure
++from app.services.business_db import one, query
++from app.workers.mfg_worker import handle
++
++
++def project_one(engine):
++    with engine.begin() as conn:
++        event = one(conn, """SELECT * FROM mfg_outbox WHERE kind='unit.recompute' AND done_at IS NULL
++            AND failed_at IS NULL AND next_at<=now() ORDER BY id FOR UPDATE SKIP LOCKED LIMIT 1""")
++        if event is None:
++            return False
++        handle(conn, None, event)
++        query(conn, "UPDATE mfg_outbox SET done_at=now() WHERE id=:id", id=event["id"])
++        return True
++
++
++def main():
++    cfg = settings()
++    configure(cfg)
++    engine = create_engine(cfg.database_url.get_secret_value(), pool_pre_ping=True, hide_parameters=True)
++    stopped = Event()
++    for signum in (signal.SIGTERM, signal.SIGINT):
++        signal.signal(signum, lambda *_: stopped.set())
++    try:
++        while not stopped.is_set():
++            try:
++                if project_one(engine):
++                    continue
++            except Exception:
++                logging.getLogger("mfg.projection").exception("projection.failed")
++            stopped.wait(2)
++    finally:
++        engine.dispose()
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/backend/tests/integration/test_sharing_window.py b/backend/tests/integration/test_sharing_window.py
+new file mode 100644
+index 0000000..aa0b4f6
+--- /dev/null
++++ b/backend/tests/integration/test_sharing_window.py
+@@ -0,0 +1,20 @@
++from uuid import uuid4
++
++from sqlalchemy import text
++
++
++def test_factory_snapshot_window_and_legacy_stations(business_app):
++    client, app, login = business_app
++    login("MFG_OPERATOR")
++    for station, cadence, timeout in [("line-a", {"sharing_interval_seconds": 300}, 660), ("line-b", {}, 45)]:
++        payload = {"station_name": station, "robots": [], **cadence}
++        receipt = client.put("/api/v1/whole-machine/presence/" + str(uuid4()), json=payload)
++        assert receipt.json()["data"]["offline_after_seconds"] == timeout
++    with app.state.engine.begin() as db:
++        db.execute(text("UPDATE mfg_stations SET last_seen_at=now()-interval '5 minutes 20 seconds'"))
++    stations = client.get("/api/v1/factory/stations").json()["data"]["items"]
++    assert {s["source_id"]: s["online"] for s in stations} == {"line-a": True, "line-b": False}
++    assert client.get("/api/v1/dashboard").json()["data"]["online_stations"] == 1
++    with app.state.engine.begin() as db:
++        db.execute(text("UPDATE mfg_stations SET last_seen_at=now()-interval '11 minutes 1 second'"))
++    assert client.get("/api/v1/dashboard").json()["data"]["online_stations"] == 0
+-- 
+2.43.0
+

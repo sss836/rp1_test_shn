@@ -85,3 +85,10 @@ describe("showcase identity", () => {
     expect(isShowcaseValue("RP1-023")).toBe(false);
   });
 });
+
+it("opens native unit and report links after choosing the factory workspace", () => {
+  expect(readLocation("", "/units/SN%2001")).toMatchObject({view:"outgoing-units", domain:"FACTORY", id:"SN 01"});
+  expect(readLocation("", "/archives/result-1")).toMatchObject({view:"outgoing-results", id:"result-1"});
+  expect(readLocation("", "/units")).toMatchObject({view:"outgoing-units", id:null});
+  expect(readLocation("?view=assets", "/units/SN-A").view).toBe("assets");
+});
