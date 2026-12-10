@@ -6,6 +6,7 @@ import { PasswordChangeScreen } from "./AuthScreens";
 import { AccountPage, AdminWorkspace } from "./SecurityPages";
 import type { User } from "../security";
 import { adminApi } from "../securityApi";
+import { ApiError } from "../client";
 const auth = vi.hoisted(() => ({ changePassword: vi.fn(), role: "SYSTEM_ADMIN" }));
 vi.mock("../auth", () => ({ useAuth: () => ({ session: { user: { id: "operator", username: "operator", display_name: "Operator", role: auth.role }, campaign_access: [] }, changePassword: auth.changePassword, logout: vi.fn() }) }));
 const clients: QueryClient[] = [];
@@ -24,25 +25,53 @@ function values(next: string, confirm = next, current = "previous-password") {
  fireEvent.change(screen.getByLabelText("确认新密码"), { target: { value: confirm } });
  fireEvent.submit(screen.getByLabelText("当前密码").closest("form")!);
 }
-it.each([PasswordChangeScreen, AccountPage])("accepts a six-character password on the forced and normal change screens", async Component => {
- render(<Component />);
- expect((screen.getByLabelText(/^新密码/) as HTMLInputElement).minLength).toBe(6);
- values("123456");
- await waitFor(() => expect(auth.changePassword).toHaveBeenCalledWith("previous-password", "123456"));
+it.each(["abcd1234", "1234567a", "１２３４５６７a"])("accepts %s on the forced and normal change screens", async password => {
+ auth.role = "FACTORY_VIEWER";
+ for (const Component of [PasswordChangeScreen, AccountPage]) {
+  auth.changePassword.mockClear();
+  render(<Component />);
+  expect((screen.getByLabelText(/^新密码/) as HTMLInputElement).minLength).toBe(8);
+  values(password);
+  await waitFor(() => expect(auth.changePassword).toHaveBeenCalledWith("previous-password", password));
+  cleanup();
+ }
 });
-it.each([PasswordChangeScreen, AccountPage])("rejects five characters and preserves matching-password checks", async Component => {
+it.each([PasswordChangeScreen, AccountPage])("rejects short or digit-only passwords and preserves matching-password checks", async Component => {
+ auth.role = "TEST_EXECUTOR";
  render(<Component />);
- values("12345");
- expect(auth.changePassword).not.toHaveBeenCalled();
- expect(screen.getByRole("alert").textContent).toMatch(/6 个字符/);
- values("123456", "654321");
+ for (const weak of ["1234567", "abc1234", "12345678", "００１２３４５６"]) {
+  values(weak);
+  expect(auth.changePassword).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toBe("新密码至少 8 位，且不能全是数字。");
+ }
+ values("abcd1234", "abcd4321");
  expect(auth.changePassword).not.toHaveBeenCalled();
  expect(screen.getByRole("alert").textContent).toMatch(/不一致/);
- values("123456", "123456", "123456");
+ values("abcd1234", "abcd1234", "abcd1234");
  expect(auth.changePassword).not.toHaveBeenCalled();
  expect(screen.getByRole("alert").textContent).toMatch(/不能与当前密码相同/);
 });
-it("sends a six-character initial password through the normal admin creation API with unchanged role and first-login setting", async () => {
+it.each([PasswordChangeScreen, AccountPage])("asks system administrators for twelve characters", async Component => {
+ render(<Component />);
+ const field = screen.getByLabelText(/^新密码/) as HTMLInputElement;
+ expect(field.minLength).toBe(12);
+ for (const weak of ["abcd1234", "abcd1234567", "123456789012"]) {
+  values(weak);
+  expect(auth.changePassword).not.toHaveBeenCalled();
+  expect(screen.getByRole("alert").textContent).toBe("新密码至少 12 位，且不能全是数字（系统管理员）。");
+ }
+ values("abcd12345678");
+ await waitFor(() => expect(auth.changePassword).toHaveBeenCalledWith("previous-password", "abcd12345678"));
+});
+it("shows the policy server error on the forced screen", async () => {
+ auth.role = "FACTORY_VIEWER";
+ auth.changePassword.mockRejectedValue(new ApiError("新密码至少 8 位，且不能全是数字。", 422, "password_policy_violation"));
+ render(<PasswordChangeScreen />);
+ expect(screen.getByText(/当前密码不符合口令规则/)).toBeTruthy();
+ values("abcd1234");
+ expect((await screen.findByRole("alert")).textContent).toBe("新密码至少 8 位，且不能全是数字。");
+});
+async function openCreate() {
  vi.spyOn(adminApi, "requests").mockResolvedValue([]);
  vi.spyOn(adminApi, "users").mockResolvedValue([]);
  const create = vi.spyOn(adminApi, "createUser").mockResolvedValue({ id: "new", username: "operator-new", display_name: "New Operator", role: "TEST_EXECUTOR", kind: "HUMAN", enabled: true, must_change_password: true });
@@ -54,10 +83,31 @@ it("sends a six-character initial password through the normal admin creation API
  fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "New Operator" } });
  fireEvent.change(screen.getByLabelText("角色"), { target: { value: "TEST_EXECUTOR" } });
  const field = screen.getByLabelText("初始密码") as HTMLInputElement;
- expect(field.minLength).toBe(6);
- fireEvent.change(field, { target: { value: "123456" } });
+ expect(field.minLength).toBe(8);
+ expect(field.placeholder).toBe("至少 8 位，且不能全是数字");
+ return { create, field };
+}
+it("sends a policy-compliant initial password through the normal admin creation API with unchanged role and first-login setting", async () => {
+ const { create, field } = await openCreate();
+ fireEvent.change(field, { target: { value: "Init1234" } });
  fireEvent.submit(field.closest("form")!);
- await waitFor(() => expect(create).toHaveBeenCalledWith({ username: "operator-new", display_name: "New Operator", role: "TEST_EXECUTOR", password: "123456", must_change_password: true }));
+ await waitFor(() => expect(create).toHaveBeenCalledWith({ username: "operator-new", display_name: "New Operator", role: "TEST_EXECUTOR", password: "Init1234", must_change_password: true }));
+});
+it("asks for twelve characters when the new account is a system administrator", async () => {
+ const { create, field } = await openCreate();
+ fireEvent.change(screen.getByLabelText("角色"), { target: { value: "SYSTEM_ADMIN" } });
+ expect(field.minLength).toBe(12);
+ fireEvent.change(field, { target: { value: "Init12345" } });
+ fireEvent.submit(field.closest("form")!);
+ expect((await screen.findByRole("alert")).textContent).toBe("初始密码至少 12 位，且不能全是数字（系统管理员）。");
+ expect(create).not.toHaveBeenCalled();
+});
+it("does not send a digit-only initial password", async () => {
+ const { create, field } = await openCreate();
+ fireEvent.change(field, { target: { value: "12345678" } });
+ fireEvent.submit(field.closest("form")!);
+ expect((await screen.findByRole("alert")).textContent).toBe("初始密码至少 8 位，且不能全是数字。");
+ expect(create).not.toHaveBeenCalled();
 });
 
 function renderDirectory() {
@@ -101,4 +151,22 @@ it("requests a reason only when an action is selected and sends the original rol
  fireEvent.change(screen.getByLabelText("停用理由"), { target: { value: "停用测试账号" } });
  fireEvent.click(screen.getByText("确认停用"));
  await waitFor(() => expect(disable).toHaveBeenCalledWith(reviewer.id, "停用测试账号"));
+});
+
+it("lets a system administrator bind and unbind a Feishu user_id with a reason", async () => {
+ const reviewer = renderDirectory();
+ const bound = { ...reviewer, feishu_user_id: "f7cb567e" };
+ const set = vi.spyOn(adminApi, "setFeishuUserId").mockResolvedValue(bound);
+ const row = (await screen.findByText("工厂复核员")).closest("tr")!;
+ expect(within(row).getByText("未绑定")).toBeTruthy();
+ fireEvent.click(within(row).getByRole("button", { name: "绑定飞书" }));
+ const field = await screen.findByLabelText(/^飞书 user_id/);
+ const saveButton = screen.getByRole("button", { name: "保存绑定" }) as HTMLButtonElement;
+ fireEvent.change(field, { target: { value: "ou_3cda9c969f737aaa05e6915dce306cb9" } });
+ fireEvent.change(screen.getByLabelText("变更理由"), { target: { value: "现场审核人" } });
+ expect(saveButton.disabled).toBe(true);
+ fireEvent.change(field, { target: { value: "f7cb567e" } });
+ expect(saveButton.disabled).toBe(false);
+ fireEvent.click(saveButton);
+ await waitFor(() => expect(set).toHaveBeenCalledWith("factory", "f7cb567e", "现场审核人"));
 });

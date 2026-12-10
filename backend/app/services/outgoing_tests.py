@@ -1,4 +1,8 @@
-"""Read the manufacturing service using its own viewer session."""
+"""Read the manufacturing service using its own viewer session.
+
+At the site, ``site_write`` also forwards a few administrator writes as the browser's own
+site session (see ``site_write``).
+"""
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime, timezone
@@ -12,9 +16,18 @@ import httpx
 
 from app.core.config import get_settings
 from app.core.errors import ApiError
+from app.services.internal_identity import HEADER as INTERNAL_IDENTITY_HEADER
 
 
 site_token = ContextVar("site_token", default="")
+# Signed identity for this request's reads from mfg-api (empty when not configured).
+site_assertion = ContextVar("site_assertion", default="")
+# mfg-api on the site's Docker network; the api reaches it directly, not through nginx.
+MFG_API_ORIGIN = "http://mfg-api:8000"
+# Upstream refusals whose code and message are shown as they are. 401 is not among them:
+# this api already accepted the session, so a 401 from mfg-api is a configuration fault and
+# must not look like the browser's session expiring.
+SITE_WRITE_PASSTHROUGH = (403, 404, 409, 422)
 
 
 class ManufacturingReader:
@@ -57,8 +70,10 @@ class ManufacturingReader:
             if not self._site_reads.acquire(blocking=False):
                 raise ApiError(503, "mfg_busy", "量产查询繁忙，请稍后刷新。")
             try:
-                with httpx.Client(base_url="http://mfg-api:8000", timeout=12, trust_env=False,
-                                  cookies={"rp1_session": token}) as client:
+                assertion = site_assertion.get()
+                headers = {INTERNAL_IDENTITY_HEADER: assertion} if assertion else {}
+                with httpx.Client(base_url=MFG_API_ORIGIN, timeout=12, trust_env=False,
+                                  cookies={"rp1_session": token}, headers=headers) as client:
                     with client.stream("GET", path, params=params) as response:
                         if not response.is_success:
                             code = response.status_code if response.status_code in (401, 403, 404, 422) else 502
@@ -104,6 +119,43 @@ class ManufacturingReader:
                     raise ApiError(502, "mfg_invalid_report", "量产服务返回的报告格式异常。")
                 return bytes(raw)
             return json.loads(raw)["data"]
+
+
+def site_write(path, *, csrf_cookie, csrf_header, idempotency_key):
+    """POST to mfg-api as the caller's own site session and return its ``data``.
+
+    No ``X-RP1-Internal-Identity`` assertion is sent: mfg-api accepts those for reads only.
+    It checks a write by asking ``/api/v1/factory/site-identity`` with the session cookie,
+    the CSRF cookie and the X-CSRF-Token header forwarded here, so the session, its role and
+    its CSRF token are verified again for this one request. mfg-api's own role rule decides.
+    """
+    token = site_token.get()
+    if not get_settings().mfg_site_integrated:
+        raise ApiError(404, "mfg_site_only", "只有现场一体部署可以在平台处理量产审批任务。")
+    if not token:
+        raise ApiError(401, "login_required", "请登录工厂端。")
+    headers = {"X-CSRF-Token": csrf_header, "Idempotency-Key": idempotency_key}
+    try:
+        with httpx.Client(base_url=MFG_API_ORIGIN, timeout=12, trust_env=False,
+                          cookies={"rp1_session": token, "rp1_csrf": csrf_cookie}) as client:
+            response = client.post(path, headers=headers)
+    except httpx.HTTPError as exc:
+        # The write may have committed before the answer was lost; the same Idempotency-Key
+        # replays it instead of acting twice.
+        raise ApiError(502, "mfg_unavailable", "量产服务没有应答，请用同一操作重试或刷新后核对。") from exc
+    try:
+        body = response.json()
+    except ValueError:
+        body = None
+    if response.is_success and isinstance(body, dict) and "data" in body:
+        return body["data"]
+    error = body.get("error") if isinstance(body, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else None
+    if (response.status_code in SITE_WRITE_PASSTHROUGH and isinstance(code, str) and isinstance(message, str)
+            and 0 < len(code) <= 64 and 0 < len(message) <= 500):
+        raise ApiError(response.status_code, code, message)
+    raise ApiError(502, "mfg_write_failed", "量产服务未完成此操作，请稍后重试。")
 
 
 reader = ManufacturingReader()

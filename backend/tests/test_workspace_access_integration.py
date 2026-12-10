@@ -28,12 +28,12 @@ def test_login_and_scope_changes(environment, monkeypatch):
         assert research.get("/api/v1/archives/" + local["id"]).status_code == 404
         assert admin.get("/api/v1/factory/outgoing/units").status_code == 200
         username = "factory-" + uuid4().hex[:12]
-        response = admin.post("/api/v1/admin/users", json=dict(username=username,display_name="分区测试",role="FACTORY_VIEWER",password="001234",must_change_password=True))
+        response = admin.post("/api/v1/admin/users", json=dict(username=username,display_name="分区测试",role="FACTORY_VIEWER",password="001234ab",must_change_password=True))
         assert response.status_code == 201, response.text
         uid = response.json()["data"]["id"]
-        assert factory.post("/api/v1/auth/login",json=dict(username=username,password="001234")).status_code == 200
+        assert factory.post("/api/v1/auth/login",json=dict(username=username,password="001234ab")).status_code == 200
         factory.headers["X-CSRF-Token"] = factory.cookies["rp1_csrf"]
-        assert factory.post("/api/v1/auth/change-password",json=dict(current_password="001234",new_password="002345")).status_code == 200
+        assert factory.post("/api/v1/auth/change-password",json=dict(current_password="001234ab",new_password="002345ab")).status_code == 200
         assert factory.get("/api/v1/factory/outgoing/units").status_code == 200
         assert factory.get("/api/v1/archives/" + rd["id"]).status_code == 404
         assert factory.get("/api/v1/archives/" + local["id"]).status_code == 404  # unapproved
@@ -46,7 +46,7 @@ def test_login_and_scope_changes(environment, monkeypatch):
         change = admin.put(f"/api/v1/admin/users/{uid}/role",json=dict(expected_role="FACTORY_VIEWER",role="TEST_EXECUTOR",reason="转入研发"))
         assert change.status_code == 200, change.text
         assert factory.get("/api/v1/auth/me").status_code == 401
-        assert factory.post("/api/v1/auth/login",json=dict(username=username,password="002345")).status_code == 200
+        assert factory.post("/api/v1/auth/login",json=dict(username=username,password="002345ab")).status_code == 200
         assert factory.get("/api/v1/auth/me").json()["data"]["user"]["role"] == "TEST_EXECUTOR"
         assert factory.get("/api/v1/factory/outgoing/units").status_code == 403
 
@@ -67,23 +67,23 @@ def test_native_roles_direct_provisioning_and_csrf(environment, monkeypatch):
         assert login(users["first"], PASSWORD).status_code == 403
         assert login(users["admin"], PASSWORD).json()["data"]["user"]["mfg_roles"] == ["MFG_ADMIN"]
         admin.post("/api/v1/admin/users", json=dict(username=manager, display_name=manager, role="FACTORY_REVIEWER",
-                                                    password="001234", must_change_password=True)).raise_for_status()
-        assert login(manager, "001234").json()["data"]["user"]["mfg_roles"] == ["MFG_ADMIN"]
+                                                    password="001234ab", must_change_password=True)).raise_for_status()
+        assert login(manager, "001234ab").json()["data"]["user"]["mfg_roles"] == ["MFG_ADMIN"]
         native.headers["X-CSRF-Token"] = native.cookies["rp1_csrf"]
         assert native.get(identity).status_code == 403
-        native.post("/api/v1/auth/change-password", json=dict(current_password="001234", new_password="002345")).raise_for_status()
+        native.post("/api/v1/auth/change-password", json=dict(current_password="001234ab", new_password="002345ab")).raise_for_status()
         native.get(identity).raise_for_status()
         fields = dict(username=executor, display_name=executor, role="FACTORY_VIEWER",
-                      password="123456", must_change_password=True)
+                      password="123456ab", must_change_password=True)
         assert native.post("/api/v1/admin/users", json=fields).status_code == 403
         for client in (admin, native):
             assert client.get(request_path).status_code == 404
             assert client.post(request_path, json={}).status_code == 404
             assert client.post(f"{request_path}/{uuid4()}/decision", json={}).status_code == 404
         admin.post("/api/v1/admin/users", json=fields).raise_for_status()
-        assert login(executor, "123456").json()["data"]["user"]["mfg_roles"] == ["MFG_OPERATOR"]
+        assert login(executor, "123456ab").json()["data"]["user"]["mfg_roles"] == ["MFG_OPERATOR"]
         native.headers["X-CSRF-Token"] = native.cookies["rp1_csrf"]
-        native.post("/api/v1/auth/change-password", json=dict(current_password="123456", new_password="123457")).raise_for_status()
+        native.post("/api/v1/auth/change-password", json=dict(current_password="123456ab", new_password="123457ab")).raise_for_status()
         assert native.post(identity).json()["data"]["mfg_roles"] == ["MFG_OPERATOR"]
         assert native.get(request_path).status_code == 404
         del native.headers["X-CSRF-Token"]

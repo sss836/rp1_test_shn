@@ -180,6 +180,7 @@ def test_container_layout_accepts_external_store_and_rejects_application_tree(ma
 
 @pytest.mark.parametrize("role,can_update,download_status,publish_status", [
     ("VIEWER", False, 403, 403), ("TEST_EXECUTOR", True, 200, 403),
+    ("FACTORY_VIEWER", True, 200, 403),
     ("SYSTEM_ADMIN", True, 200, 201),
 ])
 def test_server_role_gates(materials, monkeypatch, role, can_update, download_status, publish_status):

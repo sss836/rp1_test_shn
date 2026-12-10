@@ -7,6 +7,7 @@ from app.core.auth import RequestActorDep
 from app.core.config import get_settings
 from app.core.db import DbSession, PublicDbSession
 from app.core.errors import ApiError
+from app.core.password_policy import PasswordPolicyError
 from app.repositories.security import SecurityRepository
 from app.schemas.common import DataEnvelope
 from app.schemas.security import (
@@ -28,8 +29,12 @@ from app.services.auth import (
 router = APIRouter(prefix="/api/v1/auth", tags=["auth"])
 
 
+# Platform role -> manufacturing role. Also used by the internal Feishu identity lookup.
+FACTORY_ROLE_MAP = {"SYSTEM_ADMIN": "MFG_ADMIN", "FACTORY_REVIEWER": "MFG_ADMIN", "FACTORY_VIEWER": "MFG_OPERATOR"}
+
+
 def factory_identity(user):
-    roles = {"SYSTEM_ADMIN": "MFG_ADMIN", "FACTORY_REVIEWER": "MFG_ADMIN", "FACTORY_VIEWER": "MFG_OPERATOR"}
+    roles = FACTORY_ROLE_MAP
     if user.kind != "HUMAN" or user.role not in roles:
         raise ApiError(403, "factory_scope_required", "需要工厂账号。")
     return {**user.model_dump(mode="json"), "system": "MFG", "password_change_supported": True, "name": user.display_name, "mfg_roles": [roles[user.role]]}
@@ -76,12 +81,15 @@ def login(
             str(getattr(request.state, "request_id", "")),
             request.client.host if request.client else None,
             factory_client=factory_client,
+            workstation=payload.workstation,
         )
     except InvalidCredentialsError as exc:
+        # Locked, unknown and wrong-password attempts share one response so the
+        # lock does not reveal which usernames exist.
         raise ApiError(
             401,
             "invalid_credentials",
-            "用户名或密码错误。",
+            "用户名或密码错误。同一账号连续 5 次错误将锁定 15 分钟。",
         ) from exc
 
     if factory_client:
@@ -163,6 +171,8 @@ def change_password(
             "invalid_credentials",
             "当前密码错误。",
         ) from exc
+    except PasswordPolicyError as exc:
+        raise ApiError(422, "password_policy_violation", f"新{exc}") from exc
     except ValueError as exc:
         raise ApiError(422, "validation_error", str(exc)) from exc
     return DataEnvelope(data=user)

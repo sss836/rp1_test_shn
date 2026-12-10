@@ -98,6 +98,11 @@ export const adminApi = {
     method: "POST",
     body: JSON.stringify(input)
   }),
+  setFeishuUserId: (userId: string, feishu_user_id: string | null, reason: string) =>
+    apiRequest<User>(`/api/v1/admin/users/${userId}/feishu-user-id`, {
+      method: "PUT",
+      body: JSON.stringify({ feishu_user_id, reason })
+    }),
   disableUser: (userId: string, reason: string) =>
     apiRequest<User>(`/api/v1/admin/users/${userId}/disable`, {
       method: "POST",

@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/v1/hmi", tags=["hmi-presence"])
 
 
 def require_hmi_operator(actor: RequestActorDep) -> RequestActor:
-    if actor.principal_kind != "HUMAN" or actor.role not in {"TEST_EXECUTOR", "SYSTEM_ADMIN"} or actor.session_public_id is None:
+    if actor.principal_kind != "HUMAN" or actor.role not in {"TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_VIEWER"} or actor.session_public_id is None:
         raise ApiError(403, "hmi_operator_required", "上位机需要测试执行员或管理员的有效登录会话。")
     return actor
 
@@ -62,4 +62,6 @@ def stations(
 
 @router.get("/samples")
 def sample_options(actor: HmiOperator, session: DbSession) -> DataEnvelope[list[dict]]:
-    return DataEnvelope(data=HmiPresenceRepository(session).sample_options())
+    repository = HmiPresenceRepository(session)
+    return DataEnvelope(data=repository.factory_samples(actor.session_public_id)
+                        if actor.role == "FACTORY_VIEWER" else repository.sample_options())

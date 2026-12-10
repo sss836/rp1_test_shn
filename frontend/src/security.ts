@@ -12,6 +12,8 @@ export type User = {
   must_change_password: boolean;
   created_at?: string | null;
   disabled_at?: string | null;
+  // Present in the administrator directory only.
+  feishu_user_id?: string | null;
 };
 
 export type CampaignAccess = {

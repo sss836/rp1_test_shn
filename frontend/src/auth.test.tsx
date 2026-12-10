@@ -102,7 +102,7 @@ it.each(["network", "503"])("shows persistent, retryable logout failure after %s
 it("also keeps failed logout visible and retryable on the forced password-change screen", async () => {
   const fetchMock = defaultFetch().mockResolvedValueOnce(ok({ ...sessionA, user: { ...sessionA.user, must_change_password: true } }));
   mount();
-  await screen.findByRole("heading", { name: "首次登录，请立即修改密码" });
+  await screen.findByRole("heading", { name: "请先修改密码" });
   fetchMock.mockResolvedValueOnce(failure(503, "unavailable", "暂不可用"));
   fireEvent.click(screen.getByRole("button", { name: "退出当前账户" }));
   expect((await screen.findByRole("alert")).textContent).toContain("退出未完成");

@@ -10,6 +10,8 @@ from app.core.db import DbSession
 from app.core.errors import ApiError
 from app.domain.mtbf import IMPLEMENTATION_KEY, MtbfInputError, calculate_mtbf
 from app.repositories.mtbf import MtbfRepository
+from app.repositories.exposure_review import ExposureReviewRepository
+from app.schemas.exposure_review import ExposureBatch
 from app.schemas.common import DataEnvelope
 from app.schemas.mtbf import (
     CalculationRunView,
@@ -178,3 +180,13 @@ def get_calculation_run(
     session: DbSession,
 ) -> DataEnvelope[CalculationRunView]:
     return DataEnvelope(data=MtbfRepository(session).get_calculation_run(run_id))
+
+
+
+@router.get("/campaigns/{campaign_id}/mtbf/{scope_code}/exposure-review")
+def exposure_review(campaign_id: UUID, scope_code: str, session: DbSession, cursor: UUID | None = None, scope_id: UUID | None = None):
+    return {"data": ExposureReviewRepository(session).list(campaign_id, scope_code, cursor, scope_id)}
+
+@router.post("/campaigns/{campaign_id}/mtbf/{scope_code}/exposure-review")
+def review_exposure(campaign_id: UUID, scope_code: str, payload: ExposureBatch, session: DbSession):
+    return {"data": ExposureReviewRepository(session).apply(campaign_id, scope_code, payload)}

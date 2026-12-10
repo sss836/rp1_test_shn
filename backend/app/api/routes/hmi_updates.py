@@ -29,6 +29,7 @@ def require_human_session(actor: RequestActorDep) -> RequestActor:
 
 Human = Annotated[RequestActor, Depends(require_human_session)]
 Operator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR"))]
+DownloadOperator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_VIEWER"))]
 Admin = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN"))]
 Target = Annotated[str, Query(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9._-]*$")]
 
@@ -40,7 +41,7 @@ def latest(actor: Human, response: Response, os_id: Target, os_version: Target, 
     release = storage.latest(os_id, os_version, architecture, current_version)
     response.headers["Cache-Control"] = "no-store"
     return DataEnvelope(data=LatestRelease(available=release is not None,
-        can_update=actor.role in {"TEST_EXECUTOR", "SYSTEM_ADMIN"},
+        can_update=actor.role in {"TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_VIEWER"},
         current_version=current_version, release=release))
 
 
@@ -69,7 +70,7 @@ class PackageResponse(StreamingResponse):
 
 
 @router.get("/releases/{release_id}/package")
-def package(release_id: str, _: Human, actor: Operator):
+def package(release_id: str, _: Human, actor: DownloadOperator):
     release, stream = HmiUpdateStorage(get_settings()).package(release_id)
     return PackageResponse(release, stream)
 

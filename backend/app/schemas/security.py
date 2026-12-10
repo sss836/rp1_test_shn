@@ -6,6 +6,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.password_policy import PASSWORD_MAX_LENGTH, PASSWORD_POLICY_MESSAGE
+
 
 Role = Literal["VIEWER", "TEST_EXECUTOR", "SYSTEM_ADMIN", "FACTORY_REVIEWER", "FACTORY_VIEWER"]
 PrincipalKind = Literal["HUMAN", "SERVICE"]
@@ -122,7 +124,11 @@ class MeResponse(BaseModel):
 
 class ChangePasswordRequest(BaseModel):
     current_password: str = Field(min_length=1, max_length=1024)
-    new_password: str = Field(min_length=6, max_length=1024)
+    # The policy itself is checked by AuthService so that every violation returns
+    # the same password_policy_violation error.
+    new_password: str = Field(
+        min_length=1, max_length=PASSWORD_MAX_LENGTH, description=PASSWORD_POLICY_MESSAGE
+    )
 
     @model_validator(mode="after")
     def passwords_must_differ(self) -> ChangePasswordRequest:
@@ -133,7 +139,9 @@ class ChangePasswordRequest(BaseModel):
 
 class UserCreateRequest(BaseModel):
     username: str = Field(min_length=1, max_length=128)
-    password: str = Field(min_length=6, max_length=1024)
+    password: str = Field(
+        min_length=1, max_length=PASSWORD_MAX_LENGTH, description=PASSWORD_POLICY_MESSAGE
+    )
     display_name: str = Field(min_length=1, max_length=255)
     role: Role
     must_change_password: bool = True
@@ -165,6 +173,24 @@ class ReasonRequest(BaseModel):
         if not normalized:
             raise ValueError("reason is required")
         return normalized
+
+
+class AdminUserView(UserView):
+    """User directory row for system administrators; adds the Feishu binding."""
+
+    feishu_user_id: str | None = None
+
+
+class FeishuBindingRequest(ReasonRequest):
+    # Tenant user_id (for example f7cb567e); open_id (ou_) and union_id (on_) are rejected.
+    feishu_user_id: str | None = Field(default=None, max_length=64, pattern=r"^[A-Za-z0-9_-]{1,64}$")
+
+    @field_validator("feishu_user_id")
+    @classmethod
+    def tenant_user_id(cls, value: str | None) -> str | None:
+        if value is not None and value.startswith(("ou_", "on_")):
+            raise ValueError("use the tenant user_id, not open_id or union_id")
+        return value
 
 
 class AccessRequestCreate(ReasonRequest):

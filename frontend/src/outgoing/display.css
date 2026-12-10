@@ -53,6 +53,11 @@
 @media(max-width:900px){.out-catalog,.out-metrics {grid-template-columns:repeat(2,minmax(0,1fr));}.out-inspection {grid-template-columns:1fr;}.out-portrait {height:140px;}}
 @media(max-width:720px){.mfg-shell{display:block;}.mfg-sidebar{height:auto;position:static;padding:10px;gap:8px;}.mfg-wordmark,.mfg-identity,.mfg-sidebar nav small,.mfg-account small{display:none;}.mfg-sidebar nav,.mfg-account{display:flex;overflow:auto;gap:3px;}.mfg-sidebar button{white-space:nowrap;font-size:13px;padding:8px;}.mfg-account button{width:auto;}.mfg-topbar{padding:8px 14px;}.workspace-choice main{display:block;min-height:0;}.workspace-choice-inner{padding:40px 18px;}.workspace-robot{display:none;}.out-catalog,.out-metrics{gap:8px;}.out-catalog button,.out-metrics > div{padding:12px;}}
 .out-shortcuts {margin-top:14px;}
+.order-fields {border:0;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:16px;}
+.order-fields label {display:grid;gap:6px;color:var(--muted);font-size:14px;}
+.order-fields :is(input,select,textarea) {min-width:0;background:var(--surface);color:var(--text);border:1px solid var(--line-strong);border-radius:5px;padding:8px;font:inherit;}
+.order-note {grid-column:1/-1;}.order-note textarea {resize:vertical;}
+.order-list-heading {display:flex;align-items:baseline;justify-content:space-between;gap:12px;}
 
 .out-overview-body {display:grid;grid-template-columns:minmax(0,1fr) minmax(210px,26%);gap:16px;align-items:stretch;}
 .out-focus {position:relative;overflow:hidden;margin:16px 0;padding:22px 18px;border-radius:8px;background:#1a304d;color:white;min-height:210px;isolation:isolate;}
@@ -60,3 +65,5 @@
 .out-focus p,.out-focus .out-refresh {color:#d6e4f2;}.out-focus strong{font-size:20px;}.out-focus .out-refresh {justify-content:start;}
 .out-verdicts {display:flex;gap:10px;flex-wrap:wrap;margin:8px 0 18px;}
 @media(max-width:960px){.out-overview-body{grid-template-columns:1fr;}.out-focus{min-height:150px;margin:0;}}
+.out-confirm {margin-top:12px;padding:12px 16px;border:1px solid var(--brand);border-radius:8px;background:var(--surface-subtle);}
+.out-confirm .out-refresh {justify-content:start;}.out-confirm [role=alert] {color:#a93127;}

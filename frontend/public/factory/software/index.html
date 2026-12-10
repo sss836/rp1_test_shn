@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>量产上位机软件发布 · RP1</title>
+  <link rel="stylesheet" href="/factory/software/publish.css">
+  <script defer src="/factory/software/publish.js"></script>
+</head>
+<body>
+  <main>
+    <a href="/">← 返回 8443 工作台</a>
+    <h1>量产上位机软件发布</h1>
+    <section aria-label="上传量产上位机安装包">
+      <form id="publish">
+        <fieldset disabled>
+          <legend>上传已签名的 DEB</legend>
+          <label>签名清单（release.json）
+            <input name="manifest" type="file" accept=".json,application/json" required>
+          </label>
+          <label>DEB 安装包
+            <input name="package" type="file" accept=".deb,application/vnd.debian.binary-package" required>
+          </label>
+          <button type="submit">上传并发布</button>
+        </fieldset>
+      </form>
+      <progress id="progress" max="100" value="0" aria-label="上传进度" hidden></progress>
+      <p id="status" role="status">正在核对发布权限…</p>
+    </section>
+    <section aria-labelledby="versions">
+      <h2 id="versions">已发布版本</h2>
+      <ul id="releases"></ul>
+    </section>
+  </main>
+</body>
+</html>

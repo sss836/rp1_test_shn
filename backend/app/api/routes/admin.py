@@ -11,10 +11,13 @@ from app.api.routes.access import _access_request
 from app.core.auth import RequestActor, require_roles
 from app.core.db import DbSession
 from app.core.errors import ApiError
+from app.core.password_policy import PasswordPolicyError
 from app.repositories.security import SecurityRepository
 from app.schemas.common import DataEnvelope
 from app.schemas.security import (
     AccessDecision,
+    AdminUserView,
+    FeishuBindingRequest,
     AccessRequest,
     AuditEvent,
     CampaignAccess,
@@ -74,14 +77,43 @@ def _sqlstate(exc: Exception) -> str | None:
     return getattr(getattr(exc, "orig", None), "sqlstate", None)
 
 
-@router.get("/users", response_model=DataEnvelope[list[UserView]])
+def _admin_users(repository: SecurityRepository) -> list[AdminUserView]:
+    bindings = repository.feishu_bindings()
+    return [
+        AdminUserView(**_user(row).model_dump(), feishu_user_id=bindings.get(str(row["public_id"])))
+        for row in repository.list_users()
+    ]
+
+
+@router.get("/users", response_model=DataEnvelope[list[AdminUserView]])
 def list_users(
     _: AdminActor,
     session: DbSession,
-) -> DataEnvelope[list[UserView]]:
-    return DataEnvelope(
-        data=[_user(row) for row in SecurityRepository(session).list_users()]
-    )
+) -> DataEnvelope[list[AdminUserView]]:
+    return DataEnvelope(data=_admin_users(SecurityRepository(session)))
+
+
+@router.put("/users/{user_id}/feishu-user-id", response_model=DataEnvelope[AdminUserView])
+def set_feishu_user_id(
+    user_id: UUID,
+    payload: FeishuBindingRequest,
+    actor: AdminActor,
+    session: DbSession,
+) -> DataEnvelope[AdminUserView]:
+    """Bind (or with null unbind) the Feishu tenant user_id; audited as FEISHU_BINDING_CHANGE."""
+    repository = SecurityRepository(session)
+    try:
+        repository.set_feishu_user_id(
+            user_id, payload.feishu_user_id, payload.reason, actor.request_id, actor.source_ip
+        )
+    except IntegrityError as exc:
+        if _sqlstate(exc) == "23505":
+            raise ApiError(409, "feishu_user_id_taken", "该飞书 user_id 已绑定到其他账号。") from exc
+        raise
+    user = next((item for item in _admin_users(repository) if item.id == user_id), None)
+    if user is None or user.kind != "HUMAN":
+        raise ApiError(404, "not_found", "人员账号不存在。")
+    return DataEnvelope(data=user)
 
 
 @router.post(
@@ -96,13 +128,17 @@ def create_user(
 ) -> DataEnvelope[UserView]:
     repository = SecurityRepository(session)
     try:
+        password_hash = AuthService(get_settings(), repository).hash_new_password(
+            payload.password, payload.role
+        )
+    except PasswordPolicyError as exc:
+        raise ApiError(422, "password_policy_violation", f"初始{exc}") from exc
+    try:
         user_id = repository.create_user(
             username=payload.username,
             display_name=payload.display_name,
             role=payload.role,
-            password_hash=AuthService(
-                get_settings(), repository
-            ).hash_new_password(payload.password),
+            password_hash=password_hash,
             must_change_password=payload.must_change_password,
             request_id=actor.request_id,
             source_ip=actor.source_ip,

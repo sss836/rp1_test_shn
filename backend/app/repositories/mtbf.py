@@ -144,6 +144,7 @@ class MtbfRepository:
                        enabled, settings, updated_at
                 FROM reliability.campaign_mtbf_config
                 WHERE campaign_id = :campaign_id AND scope_id = :scope_id
+                FOR UPDATE
                 """
             ),
             context,

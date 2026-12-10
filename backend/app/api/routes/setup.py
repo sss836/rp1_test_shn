@@ -35,18 +35,21 @@ def write(operation):
 
 
 @router.get("/catalog", response_model=DataEnvelope[list[dict[str, Any]]])
-def catalog(session: DbSession):
-    return DataEnvelope(data=SetupRepository(session).catalog())
+def catalog(actor: RequestActorDep, session: DbSession):
+    return DataEnvelope(data=[] if actor.role == "FACTORY_VIEWER" else SetupRepository(session).catalog())
 
 
 @router.get("/options", response_model=DataEnvelope[dict[str, Any]])
-def options(session: DbSession):
-    return DataEnvelope(data=SetupRepository(session).options())
+def options(actor: RequestActorDep, session: DbSession):
+    repository = SetupRepository(session)
+    if actor.role == "FACTORY_VIEWER":
+        return DataEnvelope(data={"stations": repository.factory_aging_stations(actor.session_public_id)})
+    return DataEnvelope(data=repository.options())
 
 
 @router.get("/campaigns", response_model=DataEnvelope[list[dict[str, Any]]])
-def campaigns(session: DbSession):
-    return DataEnvelope(data=SetupRepository(session).campaigns())
+def campaigns(actor: RequestActorDep, session: DbSession):
+    return DataEnvelope(data=[] if actor.role == "FACTORY_VIEWER" else SetupRepository(session).campaigns())
 
 
 @router.get("/stations", response_model=DataEnvelope[RegisteredStationList])

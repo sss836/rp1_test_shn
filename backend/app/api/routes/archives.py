@@ -23,6 +23,7 @@ from app.services.curve_query import CurveQueryService
 factory_router = APIRouter(prefix="/api/v1/factory", tags=["factory-test-statistics"])
 router = APIRouter(prefix="/api/v1/archives", tags=["central-test-archives"])
 Operator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR"))]
+AgingOperator = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_VIEWER"))]
 Reader = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "VIEWER", "FACTORY_REVIEWER", "FACTORY_VIEWER"))]
 FactoryReviewer = Annotated[RequestActor, Depends(require_roles("SYSTEM_ADMIN", "TEST_EXECUTOR", "FACTORY_REVIEWER"))]
 Key = Annotated[str, Header(alias="Idempotency-Key", min_length=8, max_length=200)]
@@ -68,14 +69,14 @@ def detail(reference: str, _: Reader, session: DbSession):
 
 
 @router.post("",status_code=201)
-def create(payload: ArchiveCreate, _: Operator, session: DbSession, idempotency_key: Key):
+def create(payload: ArchiveCreate, _: AgingOperator, session: DbSession, idempotency_key: Key):
     if payload.size_bytes>get_settings().archive_max_file_bytes:
         raise ApiError(413,"archive_too_large","文件超过中央归档允许的大小。")
     return operation(lambda: ArchiveRepository(session).create(payload,idempotency_key))
 
 
 @router.put("/{reference}/content")
-async def content(reference: str,request: Request, _: Operator,session: DbSession,
+async def content(reference: str,request: Request, _: AgingOperator,session: DbSession,
                   offset: Annotated[int,Query(ge=0)],idempotency_key: Key):
     settings = get_settings()
     if request.headers.get("content-type","").split(";",1)[0].strip().lower()!="application/octet-stream":
@@ -99,7 +100,7 @@ async def content(reference: str,request: Request, _: Operator,session: DbSessio
 
 
 @router.post("/{reference}/complete",status_code=202)
-def complete(reference: str, _: Operator,session: DbSession,idempotency_key: Key):
+def complete(reference: str, _: AgingOperator,session: DbSession,idempotency_key: Key):
     def queue():
         repository = ArchiveRepository(session)
         archive = repository.lock_upload(reference)
@@ -111,7 +112,7 @@ def complete(reference: str, _: Operator,session: DbSession,idempotency_key: Key
 
 
 @router.post("/{reference}/verification")
-def verify(reference: str,payload: ArchiveVerification, _: Operator,session: DbSession,idempotency_key: Key):
+def verify(reference: str,payload: ArchiveVerification, _: AgingOperator,session: DbSession,idempotency_key: Key):
     return operation(lambda: ArchiveRepository(session).edit(reference,"verification",payload,idempotency_key))
 
 
@@ -121,8 +122,9 @@ def classify(reference: str,payload: ArchiveClassification, _: Operator,session:
 
 
 @router.post("/{reference}/submit")
-def submit(reference: str,payload: ArchiveSubmit, _: Operator,session: DbSession,idempotency_key: Key):
-    return operation(lambda: ArchiveRepository(session).submit(reference,payload,idempotency_key))
+def submit(reference: str,payload: ArchiveSubmit, actor: AgingOperator,session: DbSession,idempotency_key: Key):
+    return operation(lambda: ArchiveRepository(session).submit(
+        reference, payload, idempotency_key, factory_only=actor.role == "FACTORY_VIEWER"))
 
 
 @router.post("/{reference}/verify-and-submit")
@@ -238,7 +240,7 @@ def classify_domain(reference: str, payload: ArchiveDomainClassification, _: Ope
     return operation(lambda: ArchiveRepository(session).classify_domain(reference,payload,idempotency_key))
 
 @router.post('/{reference}/segments')
-def register_segments(reference: str, payload: RunManifest, _: Operator, session: DbSession, idempotency_key: Key):
+def register_segments(reference: str, payload: RunManifest, _: AgingOperator, session: DbSession, idempotency_key: Key):
     from app.services.run_segments import RunSegments
     def register():
         archive=ArchiveRepository(session).lock_upload(reference)
@@ -252,7 +254,7 @@ def segment_status(reference: str, _: Reader, session: DbSession):
     return DataEnvelope(data=RunSegments(session,ArchiveStorage(get_settings().archive_root)).status(archive))
 
 @router.put('/{reference}/segments/{sequence}')
-async def segment_content(reference: str, sequence: int, request: Request, _: Operator, session: DbSession, idempotency_key: Key, offset: Annotated[int,Query(ge=0)]):
+async def segment_content(reference: str, sequence: int, request: Request, _: AgingOperator, session: DbSession, idempotency_key: Key, offset: Annotated[int,Query(ge=0)]):
     from app.services.run_segments import RunSegments
     settings=get_settings();body=bytearray()
     if request.headers.get('content-type','').split(';')[0]!='application/octet-stream':raise ApiError(415,'invalid_content_type','分段须使用二进制上传')
@@ -267,7 +269,7 @@ async def segment_content(reference: str, sequence: int, request: Request, _: Op
     return await run_in_threadpool(operation,append)
 
 @router.post('/{reference}/segments-complete',status_code=202)
-def complete_segments(reference: str, _: Operator, session: DbSession, idempotency_key: Key):
+def complete_segments(reference: str, _: AgingOperator, session: DbSession, idempotency_key: Key):
     from app.services.run_segments import RunSegments
     def complete():
         repository=ArchiveRepository(session);initial=repository.get(reference);storage=ArchiveStorage(get_settings().archive_root)

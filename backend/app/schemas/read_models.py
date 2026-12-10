@@ -560,6 +560,8 @@ class MtbfVerifiedSection(BaseModel):
 
 
 class MtbfConclusionItem(BaseModel):
+    scope_id: UUID | None = None
+    scope_version: str | None = None
     campaign_id: UUID
     campaign_code: str
     campaign_name: str

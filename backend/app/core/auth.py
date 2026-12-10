@@ -63,10 +63,36 @@ def factory_route_allowed(method: str, path: str) -> bool:
     return method.upper() == "POST" and (
         re.fullmatch(r"/api/v1/archives/[^/]+/factory-review", path) is not None
         or re.fullmatch(r"/api/v1/factory/robot-result-archives/[0-9a-fA-F-]{36}/review", path) is not None
+        # Start a new Feishu instance for a refused or withdrawn approval; Feishu still decides.
+        or re.fullmatch(r"/api/v1/factory/outgoing/approval-tasks/[0-9a-fA-F-]{36}/recreate", path) is not None
     )
 
 
+def factory_aging_route_allowed(method: str, path: str) -> bool:
+    if method == "GET":
+        return path in {
+            "/api/v1/hmi/samples",
+            "/api/v1/hmi/updates/latest",
+            "/api/v1/setup/options",
+            "/api/v1/setup/catalog",
+            "/api/v1/setup/campaigns",
+            "/api/v1/archive-capabilities",
+        } or re.fullmatch(r"/api/v1/hmi/updates/releases/[0-9a-f]{32}/package", path) is not None
+    if method in {"PUT", "DELETE"} and re.fullmatch(r"/api/v1/hmi/presence/[0-9a-fA-F-]{36}", path):
+        return True
+    if method == "PUT":
+        return re.fullmatch(r"/api/v1/archives/[0-9a-fA-F-]{36}/(?:content|segments/[0-9]{1,4})", path) is not None
+    if method == "POST":
+        return path == "/api/v1/archives" or re.fullmatch(
+            r"/api/v1/archives/[0-9a-fA-F-]{36}/(?:complete|verification|submit|segments|segments-complete)", path
+        ) is not None
+    return False
+
+
 def enforce_workspace(role: Role, method: str, path: str) -> None:
+    method = method.upper()
+    if role == "FACTORY_VIEWER" and factory_aging_route_allowed(method, path):
+        return
     if path == "/api/v1/factory/site-identity" and role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"} and method in {"GET", "POST"}:
         return
     if role in {"FACTORY_REVIEWER", "FACTORY_VIEWER"}:

@@ -11,6 +11,10 @@ from argon2 import PasswordHasher, Type
 from argon2.exceptions import InvalidHashError, VerificationError
 
 from app.core.config import Settings
+from app.core.password_policy import (
+    require_password_policy,
+    violates_password_policy,
+)
 from app.repositories.security import SecurityRepository
 from app.schemas.security import Principal, UserView
 
@@ -83,7 +87,9 @@ class AuthService:
         request_id: str,
         source_ip: str | None,
         factory_client: bool = False,
+        workstation: str | None = None,
     ) -> SessionGrant:
+        """Create a browser session. ``workstation`` is stored only for factory clients."""
         normalized = username.strip().lower()
         row = self.repository.lookup_login_credential(normalized)
         candidate_hash = str(row["password_hash"]) if row else DUMMY_PASSWORD_HASH
@@ -108,6 +114,12 @@ class AuthService:
             from app.core.errors import ApiError
             raise ApiError(403, "factory_scope_required", "请使用工厂账号登录量产上位机。")
         user_id = UUID(str(row["user_public_id"]))
+        # Any human account whose password predates the current rule for its role may
+        # still sign in, but only to change the password (see PASSWORD_CHANGE_ALLOWED_PATHS).
+        require_change = (
+            not bool(row["must_change_password"])
+            and violates_password_policy(password, row["role"])
+        )
         rehash = (
             self.password_hasher.hash(password)
             if self.password_hasher.check_needs_rehash(candidate_hash)
@@ -120,11 +132,16 @@ class AuthService:
             self.repository.record_login_success(
                 user_id, request_id, source_ip, rehash
             )
+            if require_change:
+                self.repository.require_password_change(
+                    user_id, request_id, source_ip
+                )
             session_row = self.repository.create_browser_session(
                 user_id,
                 self.secret_hash(token),
                 self.secret_hash(csrf_token),
                 expires_at,
+                (workstation.strip() or None) if factory_client and workstation else None,
             )
             self.repository.session.commit()
         except Exception:
@@ -142,7 +159,7 @@ class AuthService:
             session_id=UUID(str(session_row["session_public_id"])),
             session_type="BROWSER",
             expires_at=self._as_aware(session_row["expires_at"]),
-            must_change_password=bool(row["must_change_password"]),
+            must_change_password=bool(row["must_change_password"]) or require_change,
             csrf_token_hash=self.secret_hash(csrf_token),
         )
         return SessionGrant(
@@ -196,8 +213,7 @@ class AuthService:
             or not self._verify_password(str(row["password_hash"]), current_password)
         ):
             raise CurrentPasswordInvalidError
-        if len(new_password) < 6:
-            raise ValueError("new password must contain at least 6 characters")
+        require_password_policy(new_password, principal.role)
         if current_password == new_password:
             raise ValueError("new password must differ from current password")
         if principal.session_id is None:
@@ -212,9 +228,8 @@ class AuthService:
         user_data["must_change_password"] = False
         return UserView(**user_data)
 
-    def hash_new_password(self, password: str) -> str:
-        if len(password) < 6:
-            raise ValueError("password must contain at least 6 characters")
+    def hash_new_password(self, password: str, role: str | None = None) -> str:
+        require_password_policy(password, role)
         return self.password_hasher.hash(password)
 
     def _verify_password(self, password_hash: str, password: str) -> bool:

@@ -58,15 +58,16 @@ def test_secret_hash_is_sha256_and_not_plaintext():
     assert digest != "opaque-secret"
 
 
-def test_new_password_requires_six_characters():
+def test_new_password_requires_eight_characters_and_a_non_digit():
     service = AuthService(
         Settings(),
         FakeRepository(None),  # type: ignore[arg-type]
     )
-    with pytest.raises(ValueError, match="6"):
-        service.hash_new_password("short")
+    for rejected in ("short", "123456", "12345678"):
+        with pytest.raises(ValueError, match="至少 8 位"):
+            service.hash_new_password(rejected)
     hasher = PasswordHasher(type=Type.ID)
-    for accepted in ("123456", "long-enough-password"):
+    for accepted in ("1234567a", "long-enough-password"):
         encoded = service.hash_new_password(accepted)
         assert encoded.startswith("$argon2id$")
         assert hasher.verify(encoded, accepted)

@@ -49,6 +49,9 @@ class SetupRepository:
             ) v ON true ORDER BY tc.asset_kind,tc.target_part_code,tc.case_code
         """)
 
+    def factory_aging_stations(self, session_id):
+        return self.rows("SELECT * FROM integration.factory_aging_stations(:id)", {"id": session_id})
+
     def options(self):
         return {
             "parts": self.rows("SELECT part_code AS code,name,asset_kind FROM catalog.test_target_part WHERE enabled ORDER BY part_code"),

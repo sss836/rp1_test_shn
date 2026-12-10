@@ -1,0 +1,22 @@
+:root {
+  font: 16px system-ui, sans-serif;
+  color: #182a40;
+  background: #eff4f9;
+}
+
+main { max-width: 52rem; margin: 2.5rem auto; padding: 0 1.25rem; }
+a { color: #2255a0; }
+h1 { font-size: 1.8rem; }
+h2 { font-size: 1.15rem; margin-top: 0; }
+section { margin: 1.25rem 0; padding: 1.5rem; background: white; border: 1px solid #cbd8e6; border-radius: .65rem; }
+fieldset { border: 0; padding: 0; margin: 0; }
+legend { font-weight: 650; }
+label { display: block; margin: 1rem 0; }
+input { display: block; max-width: 100%; margin-top: .35rem; font: inherit; }
+button { border: 0; border-radius: .35rem; padding: .6rem 1rem; background: #2459aa; color: white; font: inherit; cursor: pointer; }
+button:disabled { opacity: .55; cursor: default; }
+progress { width: 100%; margin-top: 1rem; }
+#status { min-height: 1.5em; margin-bottom: 0; }
+#status[data-error] { color: #a92a1f; }
+#releases { margin: 0; padding-left: 1.25rem; }
+#releases li + li { margin-top: .4rem; }

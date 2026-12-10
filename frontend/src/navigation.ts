@@ -1,7 +1,7 @@
 import type { ArchiveDataDomain } from "./archiveApi";
 import type { AssetKind, TargetPartCode } from "./types";
 
-export const outgoingViews = ["outgoing", "outgoing-units", "outgoing-catalog", "outgoing-results"] as const;
+export const outgoingViews = ["outgoing", "outgoing-orders", "outgoing-units", "outgoing-catalog", "outgoing-results"] as const;
 export type OutgoingView = typeof outgoingViews[number];
 export function isOutgoingView(view: View): view is OutgoingView {
   return outgoingViews.some(item => item === view);

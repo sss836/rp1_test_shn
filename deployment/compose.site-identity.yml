@@ -1,0 +1,11 @@
+# Site override for the platform project (rp1-pc3): the api signs X-RP1-Internal-Identity for
+# its reads from mfg-api. Use the same file as deployment/compose.site-manufacturing.yml mounts
+# for mfg-api: ${MFG_SITE_CONFIG_DIR}/internal_identity_secret.
+services:
+  api:
+    environment:
+      MFG_INTERNAL_IDENTITY_SECRET_FILE: /run/secrets/mfg-internal-identity
+    secrets: [mfg-internal-identity]
+secrets:
+  mfg-internal-identity:
+    file: ${MFG_INTERNAL_IDENTITY_SECRET:?Set the shared manufacturing identity secret file}

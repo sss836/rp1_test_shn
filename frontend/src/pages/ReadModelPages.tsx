@@ -1,3 +1,6 @@
+import { RobotTestRecords } from "../components/RobotTestRecords";
+import { RobotFaultReports } from "../components/RobotFaultReports";
+import { ExposureReview } from "../components/ExposureReview";
 import { FormEvent, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { ArrowLeft, ExternalLink, Search } from "lucide-react";
@@ -42,7 +45,7 @@ import { StatusMark } from "../components/StatusMark";
 import { AssetIdentityPanel, useAssetIdentityOptions } from "../components/AssetIdentityPanel";
 import type { SetupAsset } from "../setupApi";
 
-type Navigate = (view: "asset" | "test-case" | "execution" | "assets" | "curves", id?: string) => void;
+type Navigate = (view: "asset" | "test-case" | "execution" | "assets" | "curves" | "archive", id?: string) => void;
 
 function DurationBand({ totals }: { totals: DurationTotals }) {
   return (
@@ -285,7 +288,8 @@ export function MtbfPage({ assetKind }: { assetKind: AssetKind }) {
     queryKey: paginationKey("mtbf-conclusions", assetKind),
     initialPageParam: null as string | null,
     queryFn: ({ pageParam, signal }) => getMtbfConclusions(assetKind, pageParam ?? undefined, signal),
-    getNextPageParam: (lastPage) => lastPage.page.next_cursor
+    getNextPageParam: (lastPage) => lastPage.page.next_cursor,
+    refetchInterval: query => query.state.data?.pages.some(page => page.items.some(item => ["PENDING", "PROCESSING"].includes(item.statistical.calculation_status))) ? 2000 : false
   });
   const data = query.data?.pages[0];
   const items = mergeUniquePages(
@@ -309,7 +313,7 @@ export function MtbfPage({ assetKind }: { assetKind: AssetKind }) {
         <>
           <article className="mtbf-display">
             <header className="mtbf-command">
-              <div><span>{selected.campaign_code} · {selected.scope}</span><h2>{selected.campaign_name}</h2><p>{selected.scope_name} · {selected.statistical.method}</p></div>
+              <div><span>{selected.campaign_code} · {selected.scope} · {selected.scope_version ?? "版本待刷新"}</span><h2>{selected.campaign_name}</h2><p>{selected.scope_name} · {selected.statistical.method}</p></div>
               <label>Campaign / scope
                 <select value={`${selected.campaign_id}-${selected.scope}`} onChange={(event) => setSelectedKey(event.target.value)}>
                   {items.map((item) => <option key={`${item.campaign_id}-${item.scope}`} value={`${item.campaign_id}-${item.scope}`}>{item.campaign_code} · {item.scope}</option>)}
@@ -338,6 +342,7 @@ export function MtbfPage({ assetKind }: { assetKind: AssetKind }) {
               <Cutoff value={selected.observed.data_cutoff_at} asOf={data.as_of_at} />
             </footer>
           </article>
+          <ExposureReview key={`${selected.campaign_id}-${selected.scope_id ?? selected.scope}`} campaign={selected.campaign_id} scope={selected.scope} scopeId={selected.scope_id} />
           <LoadMore hasMore={Boolean(query.hasNextPage)} loading={query.isFetchingNextPage} failed={query.isFetchNextPageError} onLoad={() => void query.fetchNextPage()} />
         </>
       )}
@@ -509,6 +514,11 @@ export function AssetDetailPage({ id, navigate }: { id: string; navigate: Naviga
       <BackButton onClick={() => navigate("assets")} />
       <PageTitle eyebrow="ASSET DOSSIER" title={`${data.asset.code} · ${data.asset.name}`} description={[data.asset.asset_kind === "MODULE" ? "模块" : "整机", data.asset.product_family, creationScenarioName(data.asset.creation_scenario ?? "RND_TEST"), data.asset.serial_number || "SN待绑定"].join(" · ")} trailing={<div className="title-status">{(isShowcaseValue(data.asset.batch_code) || isShowcaseValue(data.asset.current_execution_code)) && <ShowcaseBadge />}<StatusMark tone={data.asset.serial_number && data.asset.lifecycle_status === "ACTIVE" ? "normal" : "muted"} label={data.asset.asset_kind === "WHOLE_MACHINE" && !data.asset.serial_number ? "计划档案" : data.asset.lifecycle_status} /></div>} />
       <AssetIdentityPanel asset={data.asset} />
+      {data.asset.asset_kind === "WHOLE_MACHINE" && data.asset.creation_scenario === "RND_TEST" && data.asset.serial_number &&
+        <>
+          <RobotFaultReports key={data.asset.id} asset={data.asset} executions={executionItems} openExecution={id => navigate("execution", id)} />
+          <RobotTestRecords id={data.asset.id} open={id => navigate("archive", id)} />
+        </>}
       <DurationBand totals={data.asset.durations} />
       <Cutoff value={data.data_cutoff_at} asOf={data.as_of_at} />
       <div className="detail-columns">

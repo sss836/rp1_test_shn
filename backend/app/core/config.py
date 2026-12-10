@@ -7,6 +7,8 @@ from uuid import UUID
 from pydantic import Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.core.password_policy import violates_password_policy
+
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
@@ -36,6 +38,8 @@ class Settings(BaseSettings):
     mfg_reader_origin: str = "https://mfg-test.roboparty.com"
     mfg_reader_credentials_file: str = ""
     mfg_reader_ca_file: str = ""
+    # Site mode: HMAC secret shared with mfg-api for X-RP1-Internal-Identity; empty disables it.
+    mfg_internal_identity_secret_file: str = ""
     worker_poll_seconds: float = 1.0
     showcase_topics_json: str = "[]"
     archive_root: str = "/var/lib/rp1/archives"
@@ -108,8 +112,10 @@ class Settings(BaseSettings):
             password = self.seed_admin_password.get_secret_value()
             if username != username.strip().lower():
                 raise ValueError("SEED_ADMIN_USERNAME must be normalized")
-            if len(password) < 6:
-                raise ValueError("SEED_ADMIN_PASSWORD must contain at least 6 characters")
+            if violates_password_policy(password, "SYSTEM_ADMIN"):
+                raise ValueError(
+                    "SEED_ADMIN_PASSWORD must have at least 12 characters and not only digits"
+                )
             if self.app_env.lower() not in {"development", "dev", "test", "testing"} and (
                 username == "local-admin"
                 or password == "RP1-Local-Admin-2026!"

@@ -2765,7 +2765,7 @@ class ReadModelRepository:
                     """
                     SELECT cfg.id AS internal_id, c.public_id AS campaign_public_id,
                            c.campaign_code, c.name AS campaign_name, c.asset_kind,
-                           s.scope_code, s.name AS scope_name, cfg.target_seconds,
+                           s.scope_code, s.name AS scope_name, s.public_id AS scope_public_id, s.version AS scope_version, cfg.target_seconds,
                            r.exposure_seconds, r.relevant_failure_count,
                            r.pending_block_count, r.pending_exposure_seconds,
                            r.excluded_exposure_seconds, r.point_estimate_hours,
@@ -2794,6 +2794,12 @@ class ReadModelRepository:
                       ORDER BY j.id DESC LIMIT 1
                     ) job ON true
                     WHERE cfg.id > :after_id AND cfg.enabled
+                      AND s.status = 'PUBLISHED'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM reliability.mtbf_scope newer
+                          WHERE newer.scope_code=s.scope_code AND newer.asset_kind=s.asset_kind
+                            AND newer.status='PUBLISHED' AND newer.version>s.version
+                      )
                       AND (CAST(:asset_kind AS text) IS NULL OR c.asset_kind = CAST(:asset_kind AS text))
                     ORDER BY cfg.id LIMIT :fetch_limit
                     """
@@ -2835,6 +2841,8 @@ class ReadModelRepository:
                     campaign_name=row["campaign_name"],
                     asset_kind=row["asset_kind"],
                     scope=row["scope_code"],
+                    scope_id=row["scope_public_id"],
+                    scope_version=row["scope_version"],
                     scope_name=row["scope_name"],
                     target_duration_seconds=(
                         _number(row["target_seconds"])

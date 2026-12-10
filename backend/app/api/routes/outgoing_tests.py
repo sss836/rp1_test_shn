@@ -3,16 +3,20 @@ from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Header, Query, Request, Response
 
 from fastapi.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
 
 from app.core.errors import ApiError
 from app.core.auth import RequestActorDep, require_roles
 from app.core.config import get_settings
+from app.core.db import PublicDbSession
 from app.api.routes.auth import factory_identity, _user_from_actor
+from app.repositories.security import SecurityRepository
 from app.schemas.common import DataEnvelope
-from app.services.outgoing_tests import reader, site_token
+from app.services.internal_identity import secret_from, sign_identity
+from app.services.outgoing_tests import reader, site_assertion, site_token, site_write
 
 async def bind_site_session(request: Request):
     token = site_token.set(request.cookies.get(get_settings().auth_cookie_name, ""))
@@ -22,15 +26,42 @@ async def bind_site_session(request: Request):
         site_token.reset(token)
 
 
+async def bind_site_identity(request: Request, actor: RequestActorDep, session: PublicDbSession):
+    """Sign the caller's identity for reads from mfg-api, so it need not call back (T5).
+
+    Async on purpose: a context variable set in a threadpool dependency would not reach the
+    endpoint. The database lookup itself runs in the threadpool.
+    """
+    settings = get_settings()
+    if (not settings.mfg_site_integrated or not settings.mfg_internal_identity_secret_file
+            or actor.session_public_id is None or request.url.path.endswith("/site-identity")):
+        yield
+        return
+    workstation = await run_in_threadpool(
+        SecurityRepository(session).browser_session_workstation, actor.session_public_id)
+    identity = factory_identity(_user_from_actor(actor)) | {"workstation": workstation}
+    token = site_assertion.set(sign_identity(identity, secret_from(settings.mfg_internal_identity_secret_file)))
+    try:
+        yield
+    finally:
+        site_assertion.reset(token)
+
+
 router = APIRouter(prefix="/api/v1/factory", tags=["manufacturing-results"],
-                   dependencies=[Depends(bind_site_session), Depends(require_roles("FACTORY_REVIEWER", "FACTORY_VIEWER", "SYSTEM_ADMIN"))])
+                   dependencies=[Depends(bind_site_session), Depends(require_roles("FACTORY_REVIEWER", "FACTORY_VIEWER", "SYSTEM_ADMIN")),
+                                 Depends(bind_site_identity)])
 
 
 @router.api_route("/site-identity", methods=["GET", "POST"])
-def site_identity(actor: RequestActorDep):
+def site_identity(actor: RequestActorDep, session: PublicDbSession):
     if not get_settings().mfg_site_integrated or actor.session_type != "BROWSER" or actor.session_public_id is None:
         raise ApiError(403, "factory_scope_required", "需要有效的工厂登录会话。")
-    return DataEnvelope(data=factory_identity(_user_from_actor(actor)))
+    # The manufacturing service trusts this workstation over request bodies (T4).
+    workstation = SecurityRepository(session).browser_session_workstation(actor.session_public_id)
+    return DataEnvelope(data=factory_identity(_user_from_actor(actor)) | {
+        "workstation": workstation,
+        "expires_at": actor.expires_at.isoformat() if actor.expires_at else None,
+    })
 
 
 @router.get("/outgoing/stations")
@@ -80,6 +111,38 @@ def report(archive_id: UUID):
         "Content-Disposition": f'inline; filename="RP1-latest-{archive_id}.pdf"',
         "X-Content-Type-Options": "nosniff",
     })
+
+
+# Approval tasks the manufacturing worker could not finish (T15): approvers refused by the
+# platform binding check, withdrawn instances and failed creations. System administrators and
+# factory reviewers map to MFG_ADMIN, which mfg-api requires for both calls; it decides again.
+APPROVAL_TASK_FIELDS = ("id", "kind", "sn", "archive_id", "state", "last_error", "updated_at")
+approval_admin = [Depends(require_roles("FACTORY_REVIEWER", "SYSTEM_ADMIN"))]
+
+
+@router.get("/outgoing/approval-tasks", dependencies=approval_admin)
+def approval_tasks():
+    if not get_settings().mfg_site_integrated:
+        raise ApiError(404, "mfg_site_only", "只有现场一体部署可以在平台处理量产审批任务。")
+    status = reader.read("/api/v1/admin/integration/status")
+    items = status.get("approval_tasks") if isinstance(status, dict) else None
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ApiError(502, "mfg_invalid_response", "量产服务返回的审批任务格式异常。")
+    # Task rows only: outbox errors and connector state stay in the manufacturing service.
+    return DataEnvelope(data={"items": [{key: item.get(key) for key in APPROVAL_TASK_FIELDS} for item in items]})
+
+
+@router.post("/outgoing/approval-tasks/{task_id}/recreate", dependencies=approval_admin)
+def recreate_approval_task(task_id: UUID, request: Request,
+                           idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]):
+    """mfg-api starts a new Feishu instance for a FAILED or CANCELED task; Feishu still decides."""
+    settings = get_settings()
+    return DataEnvelope(data=site_write(
+        f"/api/v1/admin/approval-tasks/{task_id}/recreate",
+        csrf_cookie=request.cookies.get(settings.auth_csrf_cookie_name, ""),
+        csrf_header=request.headers.get("X-CSRF-Token", ""),
+        idempotency_key=idempotency_key,
+    ))
 
 
 @router.get("/outgoing/evidence/{evidence_id}/manifest")

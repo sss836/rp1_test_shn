@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { ArrowRight, KeyRound, LogOut, ShieldCheck } from "lucide-react";
 import { useAuth } from "../auth";
 import { ApiError } from "../client";
+import { minLengthFor, policyHintFor, violatesPasswordPolicy } from "../passwordPolicy";
 
 export function AuthLoading() {
   return (
@@ -48,7 +49,7 @@ export function LoginScreen() {
     } catch (caught) {
       setError(
         caught instanceof ApiError && caught.code === "invalid_credentials"
-          ? "用户名或密码错误"
+          ? "用户名或密码错误。同一账号连续 5 次错误将锁定 15 分钟。"
           : caught instanceof Error
             ? caught.message
             : "登录失败，请稍后重试。"
@@ -93,12 +94,14 @@ export function PasswordChangeScreen() {
   const [confirm, setConfirm] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
+  const role = session?.user.role;
+  const hint = policyHintFor(role);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
     if (busy) return;
-    if (next.length < 6 || next !== confirm || next === current) {
-      setError(next.length < 6 ? "新密码至少需要 6 个字符。" : next !== confirm ? "两次输入的新密码不一致。" : "新密码不能与当前密码相同。");
+    if (violatesPasswordPolicy(next, role) || next !== confirm || next === current) {
+      setError(violatesPasswordPolicy(next, role) ? `新密码${hint}。` : next !== confirm ? "两次输入的新密码不一致。" : "新密码不能与当前密码相同。");
       return;
     }
     setBusy(true);
@@ -116,12 +119,12 @@ export function PasswordChangeScreen() {
     <main className="password-screen">
       <section className="password-panel">
         <div className="password-icon"><KeyRound aria-hidden="true" /></div>
-        <span className="eyebrow">FIRST LOGIN PROTECTION</span>
-        <h1>首次登录，请立即修改密码</h1>
-        <p>账户 <strong>{session?.user.username}</strong> 使用的是一次性本地初始密码。完成修改前，仅可访问本页或退出。</p>
+        <span className="eyebrow">PASSWORD PROTECTION</span>
+        <h1>请先修改密码</h1>
+        <p>账户 <strong>{session?.user.username}</strong> 使用的是初始密码，或当前密码不符合口令规则（{hint}）。完成修改前，仅可访问本页或退出。</p>
         <form onSubmit={submit}>
           <label>当前密码<input type="password" autoComplete="current-password" value={current} onChange={(event) => setCurrent(event.target.value)} required /></label>
-          <label>新密码<input type="password" autoComplete="new-password" minLength={6} value={next} onChange={(event) => setNext(event.target.value)} required /><small>至少 6 个字符，可用纯数字。新密码须与当前密码不同。</small></label>
+          <label>新密码<input type="password" autoComplete="new-password" minLength={minLengthFor(role)} value={next} onChange={(event) => setNext(event.target.value)} required /><small>{hint}。新密码须与当前密码不同。</small></label>
           <label>确认新密码<input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} required /></label>
           {error && <p className="form-error" role="alert">{error}</p>}
           <button className="primary-button" type="submit" disabled={busy}>{busy ? "正在更新…" : "更新密码并进入平台"}</button>

@@ -218,7 +218,7 @@ it("restricts a factory reviewer to the factory console before any research page
   mount("?view=home&domain=RESEARCH", "工厂端");
   fireEvent.click(nav().getByRole("button", {name:"工厂测试"}));
   await screen.findByRole("heading", { name: "工厂测试" });
-  expect(nav().getAllByRole("button").map(b => b.textContent)).toEqual(["出厂总览","整机台账","出厂检验目录","测试结果与报告","工厂测试"]);
+  expect(nav().getAllByRole("button").map(b => b.textContent)).toEqual(["出厂总览","生产工单","整机台账","出厂检验目录","测试结果与报告","工厂测试"]);
   expect(screen.queryByRole("heading", { name: "总控测试替身" })).toBeNull();
   expect(screen.queryByRole("button", { name: "上传测试记录" })).toBeNull();
   expect(screen.queryByRole("button", { name: "模块" })).toBeNull();

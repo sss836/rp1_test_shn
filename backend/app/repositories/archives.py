@@ -20,6 +20,10 @@ DETAIL = """SELECT a.id AS cursor,a.public_id AS id,a.execution_uuid,a.archive_c
         AND (a.owner_id=iam.current_user_id() OR iam.is_system_admin())
         AND a.processing_state='READY' AS can_analyze,
     d.data_domain,d.data_domain_source,d.serial_number,d.bench_id,d.domain_revision,
+    coalesce(iam.current_user_role()='FACTORY_VIEWER' AND a.owner_id=iam.current_user_id() AND a.origin='HMI'
+        AND d.data_domain='FACTORY' AND d.serial_number IS NOT NULL AND d.bench_id IS NOT NULL
+        AND v.revision IS NOT NULL AND a.processing_state='READY' AND a.upload_state='COMPLETE',false)
+        AS factory_submission_ready,
     iam.can_review_factory()
         AND fs.status='PENDING' AND d.data_domain='FACTORY' AS can_review,
     a.origin,a.test_name,a.actual_object,a.station_label,a.filename,a.size_bytes,a.sha256,
@@ -133,12 +137,14 @@ class ArchiveRepository:
             {"id": public_id,"received": received,"state": state})
         return self.get(public_id)
 
-    def submit(self, reference, payload: ArchiveSubmit, key):
+    def submit(self, reference, payload: ArchiveSubmit, key, *, factory_only=False):
         current = self.get(reference)
         if current["data_domain"] == "FACTORY":
             public_id = self.session.execute(text("SELECT integration.factory_submit(:id,CAST(:payload AS jsonb),:key)"),
                 {"id": current["id"], "payload": payload.model_dump_json(), "key": key}).scalar_one()
             return self.get(public_id, history=True)
+        if factory_only:
+            raise ApiError(403, "factory_scope_required", "工厂老化账号只能提交工厂归档。")
         if not current["is_owner"]:
             public_id = self.session.execute(text("""
                 SELECT integration.submit_research_archive_as_admin(

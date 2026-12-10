@@ -1,15 +1,52 @@
 # Separate compose project. Only the site's existing TLS gateway is published.
+# Networks: private is internal (no outbound). Only worker and feishu-connector also join
+# egress for open.feishu.cn:443 and the long-connection WSS host. mfg-api joins private and
+# the site network that the platform's nginx and api use; the worker joins it too, to ask the
+# platform api who may approve (T15 item 7).
+x-logging: &logging
+  driver: json-file
+  options: {max-size: 10m, max-file: '5'}
+x-mfg-env: &mfg-env
+  # Card and approval links point at the platform front end served on 8443.
+  MFG_LINK_TARGET: platform
+  # off (default here): no native Feishu approvals, no approval-forms.json, no connector;
+  # archives stay PENDING. feishu_approval needs MFG_APPROVAL_CODE_*, approval-forms.json
+  # (set MFG_APPROVAL_FORMS_FILE and mount it) and the feishu-events profile.
+  MFG_APPROVAL_CHANNEL: ${MFG_APPROVAL_CHANNEL:-off}
 x-manufacturing: &manufacturing
-  image: rp1-shn-mfg:3.0.24-mfg1
+  # Release image with the T1/T10/T11 fixes; there is no default on purpose.
+  image: ${MFG_IMAGE:?set MFG_IMAGE to the manufacturing release image}
   env_file: ${MFG_SITE_CONFIG_DIR:?required}/service.env
+  environment: *mfg-env
   volumes:
     - factory-files:/var/lib/rp1-mfg
+  # Migrations never run on start. mfg-api answers 503 schema_mismatch (also on /readyz) and the
+  # worker and connector exit while the database revision differs from the image.
   depends_on:
-    db:
-      condition: service_healthy
+    db: {condition: service_healthy}
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging: *logging
+# Backup image built from rp1-system-test-factory deploy/backup (snapshot.py). It reads the
+# evidence and software trees at /archive and /software; both are subpaths of factory-files.
+x-backup: &backup
+  image: ${MFG_BACKUP_IMAGE:?set MFG_BACKUP_IMAGE to the manufacturing backup image}
+  environment:
+    TZ: ${MFG_BACKUP_TZ:-Asia/Shanghai}
+    PGHOST: db
+    PGDATABASE: manufacturing
+    PGUSER: mfg
+    MFG_BACKUP_DAYS: ${MFG_BACKUP_DAYS:-30}
+  secrets: [db_password]
+  # The database password stays in the secret file; it is exported only inside the process.
+  entrypoint: ["sh", "-c", "export PGPASSWORD=\"$$(cat /run/secrets/db_password)\"; exec \"$$@\"", "sh"]
+  networks: [private]
+  security_opt: [no-new-privileges:true]
+  cap_drop: [ALL]
+  logging: *logging
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
     restart: unless-stopped
     environment:
       POSTGRES_USER: mfg
@@ -23,30 +60,153 @@ services:
       interval: 4s
       timeout: 3s
       retries: 15
+    security_opt: [no-new-privileges:true]
+    cap_drop: [ALL]
+    # The entrypoint starts as root, fixes data directory ownership and modes, then drops to
+    # the postgres user.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    logging: *logging
+  # Manual one-shot, only through scripts/site-manufacturing-migrate.sh (backup first, then
+  # the confirmed project name). Never started by "up".
+  migrate:
+    <<: *manufacturing
+    profiles: [migrate]
+    restart: 'no'
+    # The backup services mount these two subpaths, so they must exist.
+    command: ["sh", "-c", "mkdir -p /var/lib/rp1-mfg/archive /var/lib/rp1-mfg/software && exec alembic upgrade head"]
+    depends_on:
+      db: {condition: service_healthy}
+    networks: [private]
   mfg-api:
     <<: *manufacturing
     restart: unless-stopped
     command: ["uvicorn", "app.site_gateway:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log"]
+    environment:
+      <<: *mfg-env
+      # Same file as the platform api's (deployment/compose.site-identity.yml), read-only.
+      MFG_INTERNAL_IDENTITY_SECRET_FILE: /run/secrets/internal_identity
+      MFG_RELEASE_PUBLIC_KEY_FILE: /run/secrets/mfg_release_public_key
+      MFG_SOFTWARE_PUBLISH_ALERTS_ENABLED: "false"
+    secrets: [internal_identity, mfg_release_public_key]
     networks: [private, site]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/readyz', timeout=3).read()"]
       interval: 10s
       timeout: 5s
       retries: 8
-  projection:
+  worker:
     <<: *manufacturing
     restart: unless-stopped
-    command: ["python", "-m", "app.workers.site_projection"]
-    networks: [private]
+    command: ["python", "-m", "app.workers.mfg_worker"]
+    environment:
+      <<: *mfg-env
+      # alerts.detect raises alert.backup_stale when this file is missing or older than 26 h.
+      MFG_BACKUP_STATUS_FILE: /var/lib/rp1-mfg-backup/status.json
+      # Approvers are the platform accounts bound to the Feishu user_id, asked at the moment a
+      # decision is applied. Directly on the site network: nginx answers 404 for /api/v1/internal/.
+      MFG_APPROVER_LOOKUP_URL: http://api:8000/api/v1/internal/feishu-identities
+      MFG_INTERNAL_IDENTITY_SECRET_FILE: /run/secrets/internal_identity
+    secrets: [internal_identity]
+    volumes:
+      - factory-files:/var/lib/rp1-mfg
+      - factory-backup:/var/lib/rp1-mfg-backup:ro
+    networks: [private, egress, site]
+    healthcheck:
+      # alerts.detect refreshes the 'detection' row about once a minute on every loop pass.
+      test: ["CMD", "python", "-c", "from app.config import settings; from sqlalchemy import create_engine, text; e = create_engine(settings().database_url.get_secret_value()); c = e.connect(); ok = c.execute(text(\"SELECT at > now() - interval '5 minutes' FROM mfg_integration_state WHERE name = 'detection'\")).scalar(); raise SystemExit(0 if ok else 1)"]
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+  bitable-sync:
+    <<: *manufacturing
+    profiles: [bitable]
+    image: ${MFG_BITABLE_IMAGE:-rp1-shn-mfg:3.0.24-bitable-pdf-20261209.1}
+    restart: unless-stopped
+    env_file:
+      - ${MFG_SITE_CONFIG_DIR:?required}/service.env
+      - {path: "${MFG_SITE_CONFIG_DIR:?required}/bitable.env", required: false}
+    command: ["python", "-m", "app.workers.bitable_reviews", "publish-only"]
+    networks: [private, egress]
+    volumes: [factory-files:/var/lib/rp1-mfg:ro]
+    healthcheck:
+      test: ["CMD", "python", "-m", "app.workers.bitable_reviews", "publish-only", "health", "projection"]
+      start_period: 90s
+      interval: 45s
+      timeout: 10s
+      retries: 3
+  feishu-connector:
+    <<: *manufacturing
+    # Receives native approval events only, so it is not started by default. With
+    # MFG_APPROVAL_CHANNEL=feishu_approval add --profile feishu-events. One instance;
+    # pg_try_advisory_lock in the connector keeps a second one idle.
+    profiles: [feishu-events]
+    restart: unless-stopped
+    command: ["python", "-m", "app.services.feishu.connector"]
+    networks: [private, egress]
+  # Daily backup at 02:30 in MFG_BACKUP_TZ; backups older than MFG_BACKUP_DAYS are expired.
+  backup-scheduler:
+    <<: *backup
+    restart: unless-stopped
+    command: ["crond", "-f", "-c", "/opt/backup/crontabs"]
+    # busybox crond sets the job's groups and user before running it; without these two
+    # capabilities the job is forked but never runs.
+    cap_add: [SETGID, SETUID]
+    volumes: &backup-volumes
+      - factory-backup:/backup
+      - {type: volume, source: factory-files, target: /archive, read_only: true, volume: {subpath: archive}}
+      - {type: volume, source: factory-files, target: /software, read_only: true, volume: {subpath: software}}
+    depends_on:
+      db: {condition: service_healthy}
+  # On demand: docker compose ... --profile ops run --rm -T backup
+  backup:
+    <<: *backup
+    profiles: [ops]
+    command: ["python3", "/opt/backup/snapshot.py", "backup"]
+    volumes: *backup-volumes
+    depends_on:
+      db: {condition: service_healthy}
+  # Restore only into a NEW compose project; see deployment/manufacturing/README.md.
+  restore-prepare:
+    <<: *backup
+    profiles: [restore]
+    entrypoint: ["mkdir", "-p", "/files/archive", "/files/software"]
+    volumes: [factory-files:/files]
+    secrets: []
+  # Usage: docker compose -p <new project> ... run --rm -T restore <backup id>
+  restore:
+    <<: *backup
+    profiles: [restore]
+    entrypoint: ["sh", "-c", "export PGPASSWORD=\"$$(cat /run/secrets/db_password)\"; exec python3 /opt/backup/snapshot.py restore \"$$@\"", "sh"]
+    command: []
+    volumes:
+      - restore-source:/backup:ro
+      - {type: volume, source: factory-files, target: /archive, volume: {subpath: archive}}
+      - {type: volume, source: factory-files, target: /software, volume: {subpath: software}}
+    depends_on:
+      db: {condition: service_healthy}
+      restore-prepare: {condition: service_completed_successfully}
 networks:
   private:
     internal: true
+  egress: {}
   site:
     external: true
     name: ${MFG_SITE_NETWORK:-rp1-pc3_default}
 volumes:
   factory-db: {}
   factory-files: {}
+  factory-backup: {}
+  # The source project's backup volume, mounted read-only by restore.
+  restore-source:
+    external: true
+    name: ${MFG_SOURCE_BACKUP_VOLUME:-rp1-site-manufacturing_factory-backup}
 secrets:
   db_password:
     file: ${MFG_SITE_CONFIG_DIR:?required}/db_password
+  # HMAC key shared with the platform api (at least 32 bytes): X-RP1-Internal-Identity for
+  # mfg-api and X-RP1-Internal-Request for the worker's approver lookup.
+  internal_identity:
+    file: ${MFG_SITE_CONFIG_DIR:?required}/internal_identity_secret
+  mfg_release_public_key:
+    file: ${MFG_RELEASE_PUBLIC_KEY_PATH:-/home/shn/.local/share/rp1-hmi-updates/trust/release-public.pem}

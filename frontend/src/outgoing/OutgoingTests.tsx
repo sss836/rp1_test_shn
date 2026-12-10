@@ -5,29 +5,35 @@ import { ApiError, apiRequest } from "../client";
 import { ErrorState, LoadingState, PageTitle } from "../components/Workbench";
 import { formatDate, type OutgoingView, type View } from "../navigation";
 import catalog from "./catalog.json";
+import { WorkOrders } from "./WorkOrders";
 
 const root = "/api/v1/factory/outgoing";
 const projects = catalog.rows.filter(row => row.level === "项目");
 const labels: Record<string,string> = {
-  TESTING:"测试中", HAS_FAIL:"存在不通过项", ALL_PASS:"全部通过", PENDING_REVIEW:"待审核",
-  APPROVED:"已批准", REJECTED:"已驳回", SUPERSEDED:"已被替代", PENDING:"待审核",
-  RELEASED:"已放行", NOT_RELEASED:"未放行", RELEASE_PENDING:"放行审批中", NEEDS_RERELEASE:"需重新放行",
   READY:"就绪", UPLOADING:"上传中", FAILED:"失败", full:"完整提交", partial:"部分提交"
 };
+const verdicts = ["通过", "不通过", "待复核", "中断", "未测试", "不适用"] as const;
+type VerdictCounts = Partial<Record<(typeof verdicts)[number], number>>;
 type Navigate = (view: View, id?: string) => void;
-type Unit = {sn:string; model:string; robot_id?:string; order_no?:string; summary_state:string; release_state:string; simulated?:boolean};
-type Review = {state?:string; status?:string; approvers?:string[]; comments?:string[]; applied?:boolean};
-type Result = {id:string; serial_number?:string; source_id:string; source_kind:string; model:string; status:string; revision:number; submitted_at:string; submission_mode?:string; submitter_name?:string; review?:Review};
+type Unit = {sn:string; model:string; robot_id?:string; order_no?:string; counts?:VerdictCounts; last_tested_at?:string; simulated?:boolean};
+type Result = {id:string; serial_number?:string; source_id:string; source_kind:string; model:string; revision:number; submitted_at:string; submission_mode?:string; submitter_name?:string; filename?:string};
 type Evidence = {id:string; state:string; archive_id?:string};
-type UnitDetail = Unit & {projects:{case_code:string; test_name:string; verdict:string; status?:string; archive_id?:string}[]; archives:Result[]; evidence:Evidence[]};
+type UnitDetail = Unit & {projects:{case_code:string; test_name:string; verdict:string; archive_id?:string}[]; archives:Result[]; evidence:Evidence[]};
 type Row = {id:number; cells:string[]; source_archive_id?:string};
 type RecordDetail = Result & {filename:string; sha256:string; rows:Row[]; effective_rows?:Row[]; evidence:Evidence[]};
 type Listing<T> = {items:T[];next_cursor:string|null};
-type Overview = {throughput:number; pending_review:number; pending_release:number; online_stations:number; includes_simulated:boolean};
+type Overview = {throughput:number; station_submissions?: {submissions:number}[]; fpy?: {completed:number}; online_stations:number; includes_simulated:boolean};
 function label(value?:string) {return value ? labels[value] ?? value : "—";}
 function Badge({value}:{value?:string}) {
-  const tone = ["HAS_FAIL","REJECTED","不通过","FAILED"].includes(value ?? "") ? "bad" : ["ALL_PASS","通过","APPROVED","RELEASED","READY"].includes(value ?? "") ? "good" : ["PENDING","PENDING_REVIEW","RELEASE_PENDING"].includes(value ?? "") ? "pending" : "";
+  const tone = ["不通过","FAILED"].includes(value ?? "") ? "bad" : ["通过","READY"].includes(value ?? "") ? "good" : ["待复核","中断"].includes(value ?? "") ? "pending" : "";
   return <span className={"out-badge "+tone}>{label(value)}</span>;
+}
+function TestProgress({counts}: {counts?: VerdictCounts}) {
+  if (!counts || Object.keys(counts).length === 0) return <>暂无项目统计</>;
+  const applicable = verdicts.reduce((n, verdict) => n + (verdict === "不适用" ? 0 : counts[verdict] ?? 0), 0);
+  return <>{counts["通过"] ?? 0} / {applicable} 项通过
+    {verdicts.filter(v => ["不通过","待复核","中断"].includes(v) && counts[v]).map(v =>
+      <span key={v}> · {counts[v]} 项<Badge value={v}/></span>)}</>;
 }
 function useRead<T>(path:string, refresh: number | false = false) {
   const {session}=useAuth();
@@ -44,9 +50,9 @@ function Table({heads,children}:{heads:string[];children:ReactNode}) {
 }
 function ArchiveTable({items,open}:{items:Result[];open:(id:string)=>void}) {
   if(!items.length)return <p>暂无匹配的量产提交记录。</p>;
-  return <Table heads={["SN / 版本","工位 / 来源","提交时间","归档审核","操作"]}>{items.map(a=><tr key={a.id}>
+  return <Table heads={["SN / 版本","工位 / 来源","提交时间","操作"]}>{items.map(a=><tr key={a.id}>
     <td>{a.serial_number && <strong>{a.serial_number} · </strong>}V{a.revision} · {label(a.submission_mode)}</td><td>{a.source_id} · {a.source_kind==="simulated"?"模拟":a.source_kind==="real"?"实机":"未提供"}</td>
-    <td>{formatDate(a.submitted_at)}</td><td><Badge value={a.status}/></td><td><button onClick={()=>open(a.id)}>查看归档</button></td></tr>)}</Table>;
+    <td>{formatDate(a.submitted_at)}</td><td><button onClick={()=>open(a.id)}>查看归档</button></td></tr>)}</Table>;
 }
 function Catalog({id,navigate}:{id:string|null;navigate:Navigate}) {
   const project=projects.find(p=>p.case_code===id);
@@ -75,17 +81,17 @@ function Records({mode,navigate,compact=false}:{mode:"units"|"archives";navigate
   return <section><h2>{compact?"整机测试台账":units?"查询整机":"结果查询"}</h2>
     {!compact && <form className="out-filter" onSubmit={search}><label>{units?"整机 SN / 机器人编号":"整机 SN"}<input name={units?"q":"serial_number"} maxLength={96}/></label>
       <label>{units?"工单":"上位机编号"}<input name={units?"work_order":"source_id"} maxLength={96}/></label>
-      <label>{units?"执行状态":"审核状态"}<select name={units?"summary_state":"status"}><option value="">全部</option>{(units?["TESTING","HAS_FAIL","ALL_PASS","PENDING_REVIEW"]:["PENDING","APPROVED","REJECTED","SUPERSEDED"]).map(v=><option key={v} value={v}>{label(v)}</option>)}</select></label><button>查询</button></form>}
-    <Read query={query}>{page=><>{units? page.items.length?<Table heads={["整机 SN","机型","所属工单","测试状态","出厂放行","操作"]}>{(page.items as Unit[]).slice(0,compact?6:undefined).map(u=><tr key={u.sn}>
-      <td><strong>{u.sn}</strong>{u.simulated && " · 含模拟"}</td><td>{u.model}</td><td>{u.order_no||"—"}</td><td><Badge value={u.summary_state}/></td><td><Badge value={u.release_state}/></td>
+      {units && <label>项目结果<select name="summary_state"><option value="">全部</option><option value="HAS_FAIL">存在不通过项</option></select></label>}<button>查询</button></form>}
+    <Read query={query}>{page=><>{units? page.items.length?<Table heads={["整机 SN","机型","所属工单","最新项目结果","最近提交时间","操作"]}>{(page.items as Unit[]).slice(0,compact?6:undefined).map(u=><tr key={u.sn}>
+      <td><strong>{u.sn}</strong>{u.simulated && " · 含模拟"}</td><td>{u.model}</td><td>{u.order_no||"—"}</td><td><TestProgress counts={u.counts}/></td><td>{u.last_tested_at ? formatDate(u.last_tested_at) : "—"}</td>
       <td><button onClick={()=>navigate("outgoing-units",u.sn)}>检验详情</button></td></tr>)}</Table>:<p>暂无匹配的量产整机。</p>:<ArchiveTable items={page.items as Result[]} open={id=>navigate("outgoing-results",id)}/>}
       <div className="out-pager">{compact?<button onClick={()=>navigate("outgoing-units")}>全部整机</button>:<>
       {cursors.length>0 && <button onClick={()=>setCursors(c=>c.slice(0,-1))}>上一页</button>}{page.next_cursor && <button onClick={()=>setCursors(c=>[...c,page.next_cursor!])}>下一页</button>}</>}</div></>}</Read></section>;
 }
 function OverviewPage({navigate}:{navigate:Navigate}) {
   const query=useRead<Overview>("/overview", 30_000);
-  return <><PageTitle eyebrow="FACTORY OVERVIEW" title="整机出厂总览" description="按整机 SN 查看出厂进度、检验结果与放行状态。"/>
-    <Read query={query}>{o=><><div className="out-metrics">{[["已建档整机",o.throughput],["待审核提交",o.pending_review],["待放行整机",o.pending_release],["在线工位",o.online_stations]].map(([name,v])=><div key={name}><small>{name}</small><strong>{v}</strong></div>)}</div>{o.includes_simulated && <p>量产服务汇总包含模拟记录。</p>}</>}</Read>
+  return <><PageTitle eyebrow="FACTORY OVERVIEW" title="整机出厂总览" description="按整机 SN 查看检验结果、提交历史与测试报告。"/>
+    <Read query={query}>{o=><><div className="out-metrics">{[["已建档整机",o.throughput],["测试提交记录",o.station_submissions?.reduce((n,s)=>n+s.submissions,0) ?? "—"],["已完成全部项目测试",o.fpy?.completed ?? "—"],["在线工位",o.online_stations]].map(([name,v])=><div key={name}><small>{name}</small><strong>{v}</strong></div>)}</div>{o.includes_simulated && <p>量产服务汇总包含模拟记录。</p>}</>}</Read>
     {query.isSuccess && <StationSharing />}
     {query.isSuccess && <div className="out-overview-body"><Records mode="units" compact navigate={navigate}/><OverviewFocus navigate={navigate}/></div>}<div className="out-shortcuts"><button onClick={()=>navigate("outgoing-catalog")}>出厂检验目录 →</button><button onClick={()=>navigate("factory")}>工厂测试与现场台架 →</button></div></>;
 }
@@ -107,7 +113,7 @@ function OverviewFocus({navigate}:{navigate:Navigate}) {
   const query = useRead<Listing<Unit>>("/units?summary_state=HAS_FAIL");
   return <aside className="out-focus"><h2>待跟进整机</h2><img src="/assets/rp1-hero-front.webp" alt=""/>
     <Read query={query}>{({items})=>items.length ? <div><strong>{items[0].sn}</strong><p>{items[0].model} · {items[0].order_no || "工单未提供"}</p>
-      <Badge value={items[0].summary_state}/><p><button onClick={()=>navigate("outgoing-units",items[0].sn)}>查看逐项结果</button></p></div> : <p>暂无存在不通过项的整机。</p>}</Read></aside>;
+      <TestProgress counts={items[0].counts}/><p><button onClick={()=>navigate("outgoing-units",items[0].sn)}>查看逐项结果</button></p></div> : <p>暂无存在不通过项的整机。</p>}</Read></aside>;
 }
 function RawRows({id}:{id:string}) {
   const query=useRead<RecordDetail>("/archives/"+encodeURIComponent(id));
@@ -139,22 +145,26 @@ function UnitRecord({sn,navigate}:{sn:string;navigate:Navigate}) {
   return <><PageTitle eyebrow="UNIT INSPECTION" title={sn} trailing={<button onClick={()=>navigate("outgoing-units")}>返回整机台账</button>}/>
     <Read query={query}>{u=>{
       const a=u.archives[0];
-      return <div className="out-inspection"><aside><div className="out-portrait"><img src="/assets/rp1-hero-portrait.webp" alt="RP1 整机"/></div><h2>执行与放行</h2><dl className="out-meta">
-        <dt>机型 / 工位</dt><dd>{u.model} / {a?.source_id||"—"}</dd><dt>工单</dt><dd>{u.order_no||"—"}</dd><dt>提交版本</dt><dd>{a?"V"+a.revision+" · "+label(a.submission_mode):"尚无提交"}</dd><dt>测试判定</dt><dd><Badge value={u.summary_state}/></dd><dt>归档审核</dt><dd><Badge value={a?.status}/></dd><dt>出厂放行</dt><dd><Badge value={u.release_state}/></dd></dl>{a && <ReportLink id={a.id}/>}</aside>
-        <section><h2>逐项检验结果</h2><div className="out-verdicts">{["通过","不通过","未测试","不适用"].map(v=><span key={v}><Badge value={v}/> {u.projects.filter(project=>project.verdict===v).length}</span>)}</div><nav aria-label="检验详情">{["项目结果","原始 17 列","提交与审核历史","证据文件"].map(t=><button key={t} aria-pressed={t===tab} onClick={()=>setTab(t)}>{t}</button>)}</nav>
-          {tab==="项目结果" && <Table heads={["项目编号","出厂检验项目","测试判定","归档审核","依据"]}>{u.projects.map(p=><tr key={p.case_code}><td>{p.case_code}</td><td>{p.test_name}</td><td><Badge value={p.verdict}/></td><td><Badge value={p.status}/></td><td>{p.archive_id && <button onClick={()=>navigate("outgoing-results",p.archive_id)}>来源记录</button>}</td></tr>)}</Table>}
+      return <div className="out-inspection"><aside><div className="out-portrait"><img src="/assets/rp1-hero-portrait.webp" alt="RP1 整机"/></div><h2>整机测试记录</h2><dl className="out-meta">
+        <dt>机型 / 工位</dt><dd>{u.model} / {a?.source_id||"—"}</dd><dt>工单</dt><dd>{u.order_no||"—"}</dd><dt>提交版本</dt><dd>{a?"V"+a.revision+" · "+label(a.submission_mode):"尚无提交"}</dd><dt>最新项目结果</dt><dd><TestProgress counts={u.counts}/></dd></dl>{a && <ReportLink id={a.id}/>}</aside>
+        <section><h2>逐项检验结果</h2><div className="out-verdicts">{verdicts.map(v=><span key={v}><Badge value={v}/> {u.projects.filter(project=>project.verdict===v).length}</span>)}</div><nav aria-label="检验详情">{["项目结果","原始 17 列","提交历史","证据文件"].map(t=><button key={t} aria-pressed={t===tab} onClick={()=>setTab(t)}>{t}</button>)}</nav>
+          {tab==="项目结果" && <Table heads={["项目编号","出厂检验项目","测试判定","依据"]}>{u.projects.map(p=><tr key={p.case_code}><td>{p.case_code}</td><td>{p.test_name}</td><td><Badge value={p.verdict}/></td><td>{p.archive_id && <button onClick={()=>navigate("outgoing-results",p.archive_id)}>来源记录</button>}</td></tr>)}</Table>}
           {tab==="原始 17 列" && (a?<RawRows key={a.id} id={a.id}/>:<p>尚无已提交的原始记录。</p>)}
-          {tab==="提交与审核历史" && <ArchiveTable items={u.archives} open={id=>navigate("outgoing-results",id)}/>}
+          {tab==="提交历史" && <ArchiveTable items={u.archives} open={id=>navigate("outgoing-results",id)}/>}
           {tab==="证据文件" && <EvidenceList items={u.evidence}/>}</section></div>;
     }}</Read></>;
 }
 function ArchiveRecord({id,navigate}:{id:string;navigate:Navigate}) {
   const query=useRead<RecordDetail>("/archives/"+encodeURIComponent(id));
   return <><PageTitle eyebrow="FACTORY RESULT" title="归档详情" trailing={<button onClick={()=>navigate("outgoing-results")}>返回结果查询</button>}/>
-    <Read query={query}>{a=><><section><h2>{a.serial_number} · V{a.revision}</h2><p>{a.model} · {a.source_id} · {label(a.submission_mode)} · {formatDate(a.submitted_at)}</p><Badge value={a.status}/> <ReportLink id={id}/>
-    {a.review && <p>审批记录 {label(a.review.status||a.review.state)} {a.review.approvers?.join("、")} {a.review.comments?.join(" / ")}{a.review.applied===false && "（决定未生效）"}</p>}</section><section><h2>原始记录</h2><RawRows id={id}/></section><section><h2>证据文件</h2><EvidenceList items={a.evidence}/></section></>}</Read></>;
+    <Read query={query}>{a=><><section><h2>{a.serial_number} · V{a.revision}</h2><p>{a.model} · {a.source_id} · {label(a.submission_mode)} · {formatDate(a.submitted_at)}</p><ReportLink id={id}/>
+    </section><section><h2>原始记录</h2><RawRows id={id}/></section><section><h2>证据文件</h2><EvidenceList items={a.evidence}/></section></>}</Read></>;
 }
 export default function OutgoingTests({view,id,navigate}:{view:OutgoingView;id:string|null;navigate:Navigate}) {
+  const {session} = useAuth();
+  if (view === "outgoing-orders" && session) {
+    return <WorkOrders key={session.user.id} user={session.user}/>;
+  }
   const units=view==="outgoing-units";
   return <div className="outgoing-page">{view==="outgoing"?<OverviewPage navigate={navigate}/>:view==="outgoing-catalog"?<Catalog id={id} navigate={navigate}/>:id?
     (units?<UnitRecord key={id} sn={id} navigate={navigate}/>:<ArchiveRecord key={id} id={id} navigate={navigate}/>):<>

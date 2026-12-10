@@ -22,6 +22,7 @@ from app.api.routes import (
     dashboard,
     health,
     hmi_presence,
+    internal,
     whole_machine_presence,
     factory_monitor,
     factory_robots,
@@ -32,6 +33,7 @@ from app.api.routes import (
     motor_parameters,
     mtbf,
     read_models,
+    robot_faults,
     setup,
     submissions,
 )
@@ -182,8 +184,10 @@ app.include_router(motor_parameters.router)
 app.include_router(auth.router)
 app.include_router(access.router)
 app.include_router(admin.router)
+app.include_router(internal.router)
 app.include_router(dashboard.router)
 app.include_router(read_models.router)
+app.include_router(robot_faults.router)
 app.include_router(mtbf.router)
 app.include_router(setup.router)
 app.include_router(submissions.router)

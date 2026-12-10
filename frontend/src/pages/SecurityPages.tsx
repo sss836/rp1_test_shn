@@ -15,6 +15,7 @@ import { formatDate } from "../navigation";
 import { accessApi, adminApi } from "../securityApi";
 import type { AccessLevel } from "../security";
 import { roleLabels } from "../security";
+import { minLengthFor, policyHintFor, violatesPasswordPolicy } from "../passwordPolicy";
 
 import { UsersPanel } from "./UsersPanel";
 
@@ -48,8 +49,9 @@ export function AccountPage({ factory = false }: { factory?: boolean }) {
     if (busy) return;
     setError(null);
     setMessage("");
-    if (next.length < 6 || next !== confirm || current === next) {
-      setError(new Error(next.length < 6 ? "新密码至少 6 个字符。" : next !== confirm ? "两次新密码不一致。" : "新密码不能与当前密码相同。"));
+    const role = session?.user.role;
+    if (violatesPasswordPolicy(next, role) || next !== confirm || current === next) {
+      setError(new Error(violatesPasswordPolicy(next, role) ? `新密码${policyHintFor(role)}。` : next !== confirm ? "两次新密码不一致。" : "新密码不能与当前密码相同。"));
       return;
     }
     setBusy(true);
@@ -76,7 +78,7 @@ export function AccountPage({ factory = false }: { factory?: boolean }) {
           <h2><KeyRound aria-hidden="true" />修改密码</h2>
           <form className="compact-form" onSubmit={submit} aria-busy={busy}>
             <label>当前密码<input type="password" autoComplete="current-password" value={current} onChange={(event) => setCurrent(event.target.value)} required /></label>
-            <label>新密码<input type="password" autoComplete="new-password" minLength={6} placeholder="至少 6 位，可用纯数字" value={next} onChange={(event) => setNext(event.target.value)} required /></label>
+            <label>新密码<input type="password" autoComplete="new-password" minLength={minLengthFor(session?.user.role)} placeholder={policyHintFor(session?.user.role)} value={next} onChange={(event) => setNext(event.target.value)} required /></label>
             <label>确认新密码<input type="password" autoComplete="new-password" value={confirm} onChange={(event) => setConfirm(event.target.value)} required /></label>
             <ErrorLine error={error} />{message && <p className="form-success">{message}</p>}
             <button className="primary-button" type="submit" disabled={busy}>{busy ? "正在更新…" : "更新密码"}</button>

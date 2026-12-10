@@ -485,6 +485,8 @@ export type ExecutionJointAnalysis = {
 };
 
 export type MtbfConclusionItem = {
+  scope_id?: string | null;
+  scope_version?: string | null;
   campaign_id: string;
   campaign_code: string;
   campaign_name: string;

@@ -1,0 +1,10 @@
+.robot-fault-form { margin: 1rem 0; }
+.robot-fault-form fieldset { margin: 0 0 .75rem; padding: 1rem; border: 1px solid #bdcbd1; border-radius: .45rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(15rem, 100%), 1fr)); gap: .8rem 1.1rem; }
+.robot-fault-form legend { padding: 0 .4rem; font-weight: 600; }
+.robot-fault-form label { display: grid; gap: .3rem; }
+.robot-fault-form label:has(textarea) { grid-column: 1/-1; }
+.robot-fault-form textarea { min-height: 4.5rem; resize: vertical; }
+.robot-fault-form input, .robot-fault-form select, .robot-fault-form textarea { max-width: 100%; min-width: 0; }
+.robot-fault-item { border-top: 1px solid #d8e2e6; padding: .75rem .1rem; }
+.robot-fault-item summary { cursor: pointer; font-weight: 600; }
+.robot-fault-item p { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -39,6 +39,12 @@ class HmiPresenceRepository:
             text("SELECT * FROM integration.hmi_sample_options()")
         ).mappings()]
 
+    def factory_samples(self, session_id: UUID) -> list[dict]:
+        return [dict(row) for row in self.session.execute(
+            text("SELECT * FROM integration.factory_aging_samples(:id)"),
+            {"id": session_id},
+        ).mappings()]
+
     def _runtime_conflicts(self, installations: list[UUID]) -> dict[str, list[dict]]:
         if not installations:
             return {}
@@ -70,6 +76,9 @@ class HmiPresenceRepository:
         ).scalar_one_or_none()
         if result is None:
             raise ApiError(409, "presence_session_conflict", "上位机连接已关闭或属于其他登录会话，请重新登录。")
+        if actor.role == "FACTORY_VIEWER":
+            return {"connection_id": str(result), "heartbeat_interval_seconds": 10,
+                    "offline_after_seconds": 45, "executions": [], "runtime_conflicts": []}
         executions = self.session.execute(
             text("SELECT test.sync_live_runs(CAST(:connection_id AS uuid))"),
             {"connection_id": str(connection_id)},
@@ -89,10 +98,11 @@ class HmiPresenceRepository:
         ).scalar_one()
         if not closed:
             raise ApiError(404, "presence_not_found", "当前登录会话没有这个上位机连接。")
-        self.session.execute(
-            text("SELECT test.sync_live_runs(CAST(:connection_id AS uuid))"),
-            {"connection_id": str(connection_id)},
-        )
+        if actor.role != "FACTORY_VIEWER":
+            self.session.execute(
+                text("SELECT test.sync_live_runs(CAST(:connection_id AS uuid))"),
+                {"connection_id": str(connection_id)},
+            )
         return {"connection_id": str(connection_id), "online": False}
 
     def list_stations(self, *, cursor: UUID | None, limit: int) -> HmiStationList:

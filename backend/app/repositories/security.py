@@ -56,17 +56,21 @@ class SecurityRepository:
 
     def record_login_failure(
         self, username: str, request_id: str, source_ip: str | None
-    ) -> None:
-        self.session.execute(
-            text(
-                "SELECT iam.auth_record_login_failure("
-                ":username, :request_id, CAST(:source_ip AS inet))"
-            ),
-            {
-                "username": username,
-                "request_id": request_id,
-                "source_ip": source_ip,
-            },
+    ) -> dict[str, Any] | None:
+        # Counter and lock live in iam.user_credential (failed_attempts,
+        # locked_until); 5 consecutive failures lock the account for 15 minutes.
+        return self._one_dict(
+            self.session.execute(
+                text(
+                    "SELECT * FROM iam.auth_record_login_failure_v2("
+                    ":username, :request_id, CAST(:source_ip AS inet))"
+                ),
+                {
+                    "username": username,
+                    "request_id": request_id,
+                    "source_ip": source_ip,
+                },
+            )
         )
 
     def record_login_success(
@@ -89,30 +93,62 @@ class SecurityRepository:
             },
         )
 
+    def require_password_change(
+        self,
+        user_id: UUID,
+        request_id: str,
+        source_ip: str | None,
+    ) -> bool:
+        return bool(
+            self.session.execute(
+                text(
+                    "SELECT iam.auth_require_password_change("
+                    ":user_id, :request_id, CAST(:source_ip AS inet))"
+                ),
+                {
+                    "user_id": str(user_id),
+                    "request_id": request_id,
+                    "source_ip": source_ip,
+                },
+            ).scalar_one()
+        )
+
     def create_browser_session(
         self,
         user_id: UUID,
         token_hash: str,
         csrf_token_hash: str,
         expires_at: datetime,
+        workstation: str | None = None,
     ) -> dict[str, Any]:
-        row = self._one_dict(
-            self.session.execute(
-                text(
-                    "SELECT * FROM iam.auth_create_browser_session("
-                    ":user_id, :token_hash, :csrf_hash, :expires_at)"
-                ),
-                {
-                    "user_id": str(user_id),
-                    "token_hash": token_hash,
-                    "csrf_hash": csrf_token_hash,
-                    "expires_at": expires_at,
-                },
+        params = {
+            "user_id": str(user_id),
+            "token_hash": token_hash,
+            "csrf_hash": csrf_token_hash,
+            "expires_at": expires_at,
+        }
+        if workstation is None:
+            statement = (
+                "SELECT * FROM iam.auth_create_browser_session("
+                ":user_id, :token_hash, :csrf_hash, :expires_at)"
             )
-        )
+        else:
+            statement = (
+                "SELECT * FROM iam.auth_create_browser_session("
+                ":user_id, :token_hash, :csrf_hash, :expires_at, :workstation)"
+            )
+            params["workstation"] = workstation
+        row = self._one_dict(self.session.execute(text(statement), params))
         if row is None:
             raise RuntimeError("browser session was not created")
         return row
+
+    def browser_session_workstation(self, session_public_id: UUID) -> str | None:
+        value = self.session.execute(
+            text("SELECT iam.auth_browser_session_workstation(:id)"),
+            {"id": str(session_public_id)},
+        ).scalar_one_or_none()
+        return None if value is None else str(value)
 
     def resolve_browser_session(self, token_hash: str) -> dict[str, Any] | None:
         return self._one_dict(
@@ -324,6 +360,42 @@ class SecurityRepository:
                     "source_ip": source_ip,
                 },
             ).scalar_one()
+        )
+
+    def set_feishu_user_id(
+        self,
+        user_id: UUID,
+        feishu_user_id: str | None,
+        reason: str,
+        request_id: str,
+        source_ip: str | None,
+    ) -> bool:
+        return bool(
+            self.session.execute(
+                text(
+                    "SELECT iam.admin_set_feishu_user_id("
+                    ":user_id, :feishu, :reason, :request_id, CAST(:source_ip AS inet))"
+                ),
+                {
+                    "user_id": str(user_id),
+                    "feishu": feishu_user_id,
+                    "reason": reason,
+                    "request_id": request_id,
+                    "source_ip": source_ip,
+                },
+            ).scalar_one()
+        )
+
+    def feishu_bindings(self) -> dict[str, str]:
+        rows = self.session.execute(text("SELECT * FROM iam.admin_list_feishu_bindings()"))
+        return {str(row.public_id): str(row.feishu_user_id) for row in rows}
+
+    def lookup_feishu_users(self, feishu_user_ids: list[str]) -> list[dict[str, Any]]:
+        return self._all_dicts(
+            self.session.execute(
+                text("SELECT * FROM iam.internal_lookup_feishu_users(CAST(:ids AS text[]))"),
+                {"ids": feishu_user_ids},
+            )
         )
 
     def current_campaign_access(self) -> list[dict[str, Any]]:
