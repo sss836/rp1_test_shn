@@ -1,19 +1,22 @@
-"""Template-only parameter maintenance; expected values are never editable here."""
+"""Motor parameter maintenance and local model target editing."""
 import time
 from shiboken6 import isValid
 from PySide6.QtCore import Qt,QTimer
 from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (QDialog,QVBoxLayout,QLabel,QTableWidget,QTableWidgetItem,
                               QComboBox,QPushButton,QPlainTextEdit,QMessageBox,QHeaderView,
-                              QHBoxLayout,QGroupBox,QWidget,QTabWidget,QAbstractItemView,QFileDialog)
+                              QHBoxLayout,QGroupBox,QWidget,QTabWidget,QAbstractItemView,QFileDialog,QInputDialog)
 from factory_hmi.client import GatewayError
-from factory_hmi.motor_parameter_contract import display
+from factory_hmi.motor_parameter_contract import MODELS, display
+from factory_hmi.core.production_parameters import SOURCE_KIND, LOCAL_TARGET_SOURCE
+from .motor_target_editor import MotorTargetEditor
 from factory_hmi.core.parameter_reference import describe_reference,reference_text
 from .motor_firmware_dialog import motor_target_key
 
 SCRIPT_PROFILE='lro-pn-script-v1'
 SCRIPT_ASSOCIATION='脚本兼容：单请求时序关联，回包不含Pn编号'
 TEMPLATE_ENTRIES_ROLE = Qt.ItemDataRole.UserRole + 1
+TEMPLATE_SOURCE_ROLE = Qt.ItemDataRole.UserRole + 2
 REFERENCE_ITEM_STATES={'read':'已记录实测值','reference_match':'与参考一致','reference_difference':'与参考有差异'}
 REFERENCE_JOB_STATES={'reference_checked':'只读检查结束','reference_checked_with_findings':'只读检查结束，有差异或未核验项'}
 
@@ -24,6 +27,7 @@ class MotorParametersDialog(QDialog):
         self.account=identity();self.pending=False;self.preview_value=None;self.job={};self.prompted=set()
         self.rows=[];self.selected_motor=selected_motor;self.configuration_sha256=None
         self.reference_dialog=None
+        self.target_editor=None
         self._closed=False;self._request_label='';self._read_revision=None;self._selection_revision=0
         self._comparison_read_job_id = None
         self.local_write_authorized = False
@@ -60,8 +64,9 @@ class MotorParametersDialog(QDialog):
         self.templates_button=QPushButton('刷新适用模板',self)
         self.select_all_button=QPushButton('全选',self)
         self.clear_selection_button=QPushButton('清除选择',self)
+        self.edit_targets_button=QPushButton('编辑目标参数',self)
         self.import_button=QPushButton('导入签名模板…',self)
-        for button in (self.reload_button,self.select_all_button,self.clear_selection_button,self.templates_button,self.import_button):
+        for button in (self.reload_button,self.select_all_button,self.clear_selection_button,self.templates_button,self.edit_targets_button,self.import_button):
             button.setObjectName('outlineButton');toolbar.addWidget(button)
         toolbar.addStretch(1)
         self.target_count=QLabel('尚无目标',self);toolbar.addWidget(self.target_count)
@@ -125,7 +130,7 @@ class MotorParametersDialog(QDialog):
                 (self.select_all_button,lambda:self.select_rows(True)),
                 (self.clear_selection_button,lambda:self.select_rows(False)),
                 (self.templates_button,self.refresh_templates),(self.import_button,self.import_templates),
-                (self.read_reference_button,self.read_reference),
+                (self.edit_targets_button,self.edit_targets),(self.read_reference_button,self.read_reference),
                 (self.read_button,self.read_comparison),(self.preview_button,self.update_selected),
                 (self.ack_button,self.acknowledge),
                 (self.verify_button,lambda:self.action('readback',{'job_id':self.job['job_id']})),
@@ -165,7 +170,7 @@ class MotorParametersDialog(QDialog):
     def _value_text(item,raw):
         if raw is None:return '未取得'
         shown=display(item,raw);values=shown['value']
-        value=' ～ '.join(f'{v:g}' for v in values)
+        value=' ～ '.join(f'{v:.12g}' for v in values)
         return value+' '+shown['unit']
 
     def _render_comparison(self,value):
@@ -318,6 +323,10 @@ class MotorParametersDialog(QDialog):
         self.select_all_button.setEnabled(idle and len(selected)<self.table.rowCount())
         self.clear_selection_button.setEnabled(idle and bool(selected))
         self.templates_button.setEnabled(idle and write_authorized and bool(selected))
+        if self.target_editor is not None and isValid(self.target_editor):
+            self.target_editor.setEnabled(not self.pending)
+        self.edit_targets_button.setEnabled(local and idle and write_authorized)
+        self.edit_targets_button.setToolTip('选择本机来源后，可按型号编辑并保存目标数值。')
         self.import_button.setVisible(local)
         self.import_button.setEnabled(idle)
         self.read_reference_button.setEnabled(idle and bool(selected))
@@ -426,14 +435,69 @@ class MotorParametersDialog(QDialog):
             self.table.blockSignals(False);self.invalidate();self.show_job(value['job'])
         self.request_status('读取参数目标', received)
 
+    def edit_targets(self):
+        if not self.edit_targets_button.isEnabled():
+            return
+        selected = self._selected()
+        current = self.rows[selected[0]]['model'] if selected else MODELS[0]
+        model, ok = QInputDialog.getItem(self, '编辑目标参数', '选择本机目标适用的电机型号',
+                                         MODELS, MODELS.index(current) if current in MODELS else 0, False)
+        if ok:
+            self.request('读取本机目标参数', lambda: self.client.motor_target_profile(model),
+                         self._open_target_editor, local=True)
+
+    def _open_target_editor(self, profile):
+        editor = MotorTargetEditor(profile, self)
+        editor.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        self.target_editor = editor
+        self.finished.connect(editor.close)
+
+        def save(values):
+            refresh_rows = []
+            if self.pending:
+                return
+            model = profile['model']
+            def operation():
+                return self.client.save_motor_target_profile(model, profile['revision'], values)
+            def saved(_):
+                if isValid(editor):
+                    editor.accept()
+                self._comparison_read_job_id = None
+                self.invalidate()
+                if self.job.get('mode') in ('read', 'read_reference'):
+                    self.job = {}
+                    self._render_comparison({})
+                    self._set_details('')
+                for i, row in enumerate(self.rows):
+                    if row['model'] == model:
+                        combo = self.table.cellWidget(i, 5)
+                        if combo.currentData(TEMPLATE_SOURCE_ROLE) in (None, SOURCE_KIND, LOCAL_TARGET_SOURCE):
+                            combo.blockSignals(True)
+                            combo.clear()
+                            combo.setPlaceholderText('本机目标已保存，待读取比较')
+                            combo.blockSignals(False)
+                            if row.get('firmware_generation') in (108, 109):
+                                refresh_rows.append(i)
+                self.render_motor_comparison(self.job)
+                self._update_error = f'{model} 目标参数已保存到本机。点击“读取并比较”可核对实际值。'
+                self.result_status.setText('目标已保存 · 待重新比较')
+            def refreshed():
+                if refresh_rows:
+                    self.templates(positions=refresh_rows)
+            self.request('保存本机目标参数', operation, saved, local=True, after_success=refreshed)
+
+        editor.save_requested.connect(save)
+        editor.open()
+
     def import_templates(self):
         path, _ = QFileDialog.getOpenFileName(self, '导入签名参数模板', '', '签名目录 (*.json)')
         if path:
             self.request('导入签名参数模板', lambda: self.client.motor_parameter_import(path),
                          lambda _: self.invalidate(), after_success=self.reload, local=True)
 
-    def templates(self, *, after_success=None, only_missing=False):
-        selected=[(i,self.rows[i]) for i in self._selected()
+    def templates(self, *, after_success=None, only_missing=False, positions=None):
+        positions = self._selected() if positions is None else positions
+        selected=[(i,self.rows[i]) for i in positions
                   if not only_missing or not self.table.cellWidget(i, 5).currentData()]
         if not selected:return
         local=self.is_local()
@@ -455,13 +519,18 @@ class MotorParametersDialog(QDialog):
                 combo=self.table.cellWidget(i,5);previous=combo.currentData();combo.blockSignals(True);combo.clear();combo.setToolTip(error or '')
                 for row in records:
                     t=row['template'];profile=' · 脚本兼容Pn' if t.get('protocol_profile')==SCRIPT_PROFILE else ''
-                    label=(f"产线参数 · {t['model']} · {'109全量' if t.get('protocol_profile') else '108基础参数'}"
-                           if row.get('execution_source')=='bundled-production-script' else f"{t['version']} · {t['model']} · {row['sha256'][:12]}{profile}")
+                    source = row.get('execution_source')
+                    if source in (SOURCE_KIND, LOCAL_TARGET_SOURCE):
+                        name = '本机编辑目标' if source == LOCAL_TARGET_SOURCE else '产线参数'
+                        label = f"{name} · {t['model']} · {'109全量' if t.get('protocol_profile') else '108基础参数'}"
+                    else:
+                        label = f"{t['version']} · {t['model']} · {row['sha256'][:12]}{profile}"
                     combo.addItem(label,t['template_id'])
+                    combo.setItemData(combo.count()-1, source or 'signed', TEMPLATE_SOURCE_ROLE)
                     combo.setItemData(combo.count()-1,self.template_details(t),Qt.ItemDataRole.ToolTipRole)
                     combo.setItemData(combo.count()-1,t.get('entries',[]),TEMPLATE_ENTRIES_ROLE)
                 if previous and combo.findData(previous)>=0:combo.setCurrentIndex(combo.findData(previous))
-                elif records and records[0].get('execution_source')=='bundled-production-script':combo.setCurrentIndex(0)
+                elif records and records[0].get('execution_source') in (SOURCE_KIND, LOCAL_TARGET_SOURCE):combo.setCurrentIndex(0)
                 elif combo.count()==1:combo.setCurrentIndex(0)
                 elif combo.count()>1:
                     combo.setPlaceholderText('选择适用模板')
@@ -471,9 +540,9 @@ class MotorParametersDialog(QDialog):
                     failures.append(f"{target['interface']} ID {target['motor_id']}：{error}")
                 else:combo.setPlaceholderText('无适用的本机产线参数或已导入模板' if local else '暂无已发布适用模板')
                 combo.blockSignals(False)
-            source=('按电机型号自动匹配内置产线参数；无需登录或联网。' if local
+            source=('按型号优先使用本机保存的目标，首次使用内置产线参数。' if local
                     else '仅列出管理员已确认完整版本适用性的模板。')
-            details=source+'\n108使用脚本的8项基础参数；升级109后使用该型号的完整参数。\n内置产线参数按原脚本读写和比较，写后统一重新上电核验。'
+            details=source+'\n108使用脚本的8项基础参数；升级109后使用该型号的完整参数。\nPn 目标使用十进制原始整数。Pn参考资料的显示倍率不用于换算发送值。\n内置产线参数按原脚本读写和比较，写后统一重新上电核验。'
             self._set_details('\n'.join([details,*failures]))
             self._loading_templates=True
             try:self.invalidate()
@@ -629,7 +698,7 @@ class MotorParametersDialog(QDialog):
         self._update_flow['stage']='preview'
         def received(value):
             if not self._flow_current():return
-            self.preview_value=value;self._set_details('尚未写入；请核对实际旧值与型号对应的产线参数。\n'+self.describe(value))
+            self.preview_value=value;self._set_details('尚未写入；请核对实际旧值、目标值与所选型号。\n'+self.describe(value))
             self._render_comparison(value);self.result_status.setText('写入清单已就绪 · 尚未写入')
         self.request_action('准备所选参数更新','preview',
                             {'read_job_id':job['job_id'],'selections':selections},received,after_success=self.start)
@@ -679,7 +748,7 @@ class MotorParametersDialog(QDialog):
     @staticmethod
     def template_details(template):
         applicability='；'.join(' / '.join(f"{name}={row.get(name,'未知')}" for name in ('raw_firmware','software','hardware','protocol')) for row in template.get('applicability',[])) or '待核实'
-        profile=('产线脚本逐项读写；普通值按原脚本容差比较，Pn按整数比较' if template.get('source','').startswith('bundled:')
+        profile=('产线脚本逐项读写；普通值按原脚本容差比较，Pn按整数比较' if template.get('source','').startswith(('bundled:', '本机编辑目标'))
                  else SCRIPT_ASSOCIATION if template.get('protocol_profile')==SCRIPT_PROFILE else '普通参数配置')
         return f"模板型号 {template['model']}；适用完整版本：{applicability}\n协议配置：{template.get('protocol_profile','未声明')}；{profile}\n来源 {template['source']}；来源SHA256 {template['source_sha256']}"
     @staticmethod

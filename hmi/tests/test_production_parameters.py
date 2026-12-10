@@ -41,11 +41,14 @@ def obs(index=0, generation=109, model=None):
     return result
 
 
-@pytest.mark.parametrize('model,count,kt,cur',[(MODELS[0],12,174,180),(MODELS[1],17,162,320),(MODELS[2],15,231,350),(MODELS[3],15,238,900)])
+@pytest.mark.parametrize('model,count,kt,cur',[(MODELS[0],14,174,180),(MODELS[1],19,162,320),(MODELS[2],17,231,350),(MODELS[3],17,238,900)])
 def test_exact_production_model_tables(model,count,kt,cur):
     record=production_record(obs(model=model));t=record['template']
     entries={e['key']:e['expected_raw'] for e in t['entries']}
     assert len(entries)==count and entries['kt']==[kt] and entries['cur']==[-cur,cur]
+    from factory_hmi.core.parameter_reference import script_reference
+    assert entries == {e['key']:e['expected_raw'] for e in script_reference(model)['entries']}
+    assert [entries[k] for k in ('pn_0402','pn_0403','pn_0e79','pn_0e7a')] == [[400],[400],[1000],[93]]
     assert entries['can_timeout']==[0] and entries['pn_0e71']==[75]
     assert t['source_sha256']==SOURCE_SHA256 and record['execution_source']==SOURCE_KIND
     assert len(production_record(obs(generation=108,model=model))['template']['entries'])==8
@@ -138,9 +141,14 @@ def make_production_task(tmp_path,n=7,fail_key=None):
 def test_offline_single_and_all_write_production_order_and_one_power_ack(tmp_path,indices):
     task,selections,state,events,sessions=make_production_task(tmp_path)
     chosen=[selections[i] for i in indices]
+    defaults = {'pn_0402':[400], 'pn_0403':[400], 'pn_0e79':[1000], 'pn_0e7a':[93]}
+    for i in indices:
+        state[i + 1].update(pn_0402=[300], pn_0403=[300], pn_0e79=[0], pn_0e7a=[0])
     try:
         task.read(chosen,local=True);job=finish(task)
         assert job['status']=='checked_with_differences', job.get('error')
+        for row in job['targets']:
+            assert defaults.keys() <= {item['key'] for item in row['items'] if item['status']=='mismatch'}
         plan=task.preview(job['job_id'],selections=chosen,local=True)
         events.clear();task.start(plan['preview_id'],True,local=True)
         pending=wait(task,'awaiting_power')
@@ -148,6 +156,7 @@ def test_offline_single_and_all_write_production_order_and_one_power_ack(tmp_pat
         assert {e[1] for e in events}=={i+1 for i in indices}
         p=load_script()
         for i in indices:
+            assert {k:state[i+1][k] for k in defaults} == defaults
             # No parameter reads interleaved between first and last write.
             per_motor=[e for e in events if e[1]==i+1]
             def is_write(e):

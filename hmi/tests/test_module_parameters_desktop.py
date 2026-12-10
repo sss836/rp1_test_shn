@@ -331,3 +331,52 @@ def test_batch_parameter_completion_only_prompts_once(dialog,tmp_path):
         for row in job['targets']:row['status']='awaiting_power'
         d.show_job(job);d.show_job(job);assert message.call_count==1
     task.cancel()
+
+
+def test_edit_local_model_without_motor_and_cancel_or_save(dialog, tmp_path):
+    from factory_hmi.core.local_motor_targets import LocalMotorTargets
+    from PySide6.QtWidgets import QInputDialog
+    d, run, client, *_ = dialog
+    store = LocalMotorTargets(tmp_path)
+    model = 'LRO_6562'
+    client.motor_target_profile.side_effect = store.profile
+    client.save_motor_target_profile.side_effect = store.save
+    def deliver():
+        call = run.call_args
+        call.args[2](call.args[1]())
+        call.kwargs['on_finished']()
+
+    d.source.setCurrentIndex(0)
+    call = run.call_args
+    call.args[2]({'result': {'targets': [], 'job': {}, 'write_authorized': True}})
+    call.kwargs['on_finished']()
+    d.show()
+    def open_editor():
+        with patch.object(QInputDialog, 'getItem', return_value=(model, True)):
+            d.edit_targets_button.click()
+        deliver()
+        return d.target_editor
+    editor = open_editor()
+    editor.fields['kt'][0].setText('2.21')
+    editor.reject()
+    client.save_motor_target_profile.assert_not_called()
+    editor = open_editor()
+    editor.fields['kt'][0].setText('2.211')
+    editor.save_button.click()
+    assert '最小步长' in editor.message.text()
+    editor.fields['kt'][0].setText('2.21')
+    editor.fields['pos'][0].setText('-10.25')
+    fields = ('pn_0402', 'pn_0403', 'pn_0e79', 'pn_0e7a')
+    assert [editor.fields[k][0].text() for k in fields] == ['400','400','1000','93']
+    for key, value in zip(fields, ('421','399','1111','95')):
+        editor.fields[key][0].setText(value)
+    editor.save_button.click()
+    deliver()
+    assert '已保存' in d.result_status.text()
+    editor = open_editor()
+    assert editor.fields['kt'][0].text() == '2.21'
+    assert editor.fields['pos'][0].text() == '-10.25'
+    assert [editor.fields[k][0].text() for k in fields] == ['421','399','1111','95']
+    client.motor_parameter_action.assert_not_called()
+    client.refresh_motor_versions.assert_not_called()
+    editor.reject()

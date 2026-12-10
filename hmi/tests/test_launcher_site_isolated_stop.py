@@ -141,3 +141,14 @@ def test_site_isolated_request_can_retry_a_blocked_ordinary_stop(launcher, tmp_p
     assert [call.args[3] for call in prepares.call_args_list] == [False, True]
     control.receive.assert_called_once()
     gateway.terminate.assert_called_once()
+
+
+def test_desktop_request_for_a_replaced_launcher_does_not_stop_new_instance(launcher, tmp_path, monkeypatch):
+    monkeypatch.setattr(launcher, "running", lambda _state: {"pid": 321, "start": "234", "site_isolated_stop": True})
+    monkeypatch.setattr(sys, "argv", ["rp1-test-hmi", "stop", "--site-isolated",
+                                    "--state-dir", str(tmp_path), "--expected-launcher", "321:123"])
+    request = Mock()
+    monkeypatch.setattr(launcher, "request_site_isolated_stop", request)
+    with pytest.raises(RuntimeError, match="上位机实例已变化"):
+        launcher.main()
+    request.assert_not_called()

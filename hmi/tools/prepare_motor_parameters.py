@@ -14,7 +14,8 @@ SOURCE_SHA256,MODELS,validate=_contract.SOURCE_SHA256,_contract.MODELS,_contract
 
 def extract(path):
     raw=Path(path).read_bytes()
-    if hashlib.sha256(raw).hexdigest()!=SOURCE_SHA256:raise ValueError('参数脚本来源哈希不符')
+    source_hash = hashlib.sha256(raw).hexdigest()
+    if source_hash not in (SOURCE_SHA256, _contract.LEGACY_SOURCE_SHA256):raise ValueError('参数脚本来源哈希不符')
     assignments={}
     for node in ast.parse(raw).body:
         if isinstance(node,ast.AnnAssign) and isinstance(node.target,ast.Name):
@@ -34,7 +35,7 @@ def extract(path):
             entries.append(dict(key=key,expected_raw=raw_values,tolerance_raw=0 if key=='can_timeout' else max(1,int(max(map(abs,raw_values))*.01))))
         for pn,value in assignments['PN_SETTINGS']+assignments['MODEL_PN_SETTINGS'].get(model,())+((0x0e71,75),):
             entries.append(dict(key=f'pn_{pn:04x}',expected_raw=[value],tolerance_raw=0))
-        t=dict(schema='rp1-motor-parameters-v1',template_id=hashlib.sha256(f'{SOURCE_SHA256}:{model}'.encode()).hexdigest()[:32],version='candidate-1',model=MODELS[model],source_sha256=SOURCE_SHA256,source=str(path),applicability=[],entries=entries,confirmation=None)
+        t=dict(schema='rp1-motor-parameters-v1',template_id=hashlib.sha256(f'{source_hash}:{model}'.encode()).hexdigest()[:32],version='candidate-1',model=MODELS[model],source_sha256=source_hash,source=str(path),applicability=[],entries=entries,confirmation=None)
         rows.append(validate(t))
     return rows
 
@@ -53,7 +54,7 @@ def prepare_script_compatible(path, *, applicability, confirmation, version='scr
         if candidate['model'] not in applicability:
             continue
         candidate.update(schema=_contract.SCHEMA_V2,protocol_profile=_contract.PN_SCRIPT_PROFILE,
-                         template_id=hashlib.sha256(f'{SOURCE_SHA256}:{candidate["model"]}:{_contract.PN_SCRIPT_PROFILE}'.encode()).hexdigest()[:32],
+                         template_id=hashlib.sha256(f'{candidate["source_sha256"]}:{candidate["model"]}:{_contract.PN_SCRIPT_PROFILE}'.encode()).hexdigest()[:32],
                          version=version,applicability=deepcopy(applicability[candidate['model']]),
                          confirmation=deepcopy(confirmation))
         # Reuse publication validation to ensure this review artifact is complete;

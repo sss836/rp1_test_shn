@@ -112,8 +112,10 @@ PNE71_PARAMETER_NUMBER = 0x0E71
 PNE71_OVERVOLTAGE_LEVEL = 75
 PN_SETTINGS = (
     (0x0401, 200),
-    (0x0402, 300),
-    (0x0403, 300),
+    (0x0402, 400),
+    (0x0403, 400),
+    (0x0E79, 1000),
+    (0x0E7A, 0x005D),
 )
 # Raw values from the PJ3 expected-parameter CSVs; no values supplied for model 0.
 MODEL_PN_SETTINGS = {

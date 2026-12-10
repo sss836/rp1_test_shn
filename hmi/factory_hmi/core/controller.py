@@ -24,6 +24,7 @@ from factory_hmi.models import (
 
 from ._legacy import motor_default_positions
 from .backend import MotorBackend, MotorProtocolPending, MotorsPyBackend
+from .can_fault_trace import CanFaultTrace
 from .telemetry_hub import TelemetryHub
 from .config import build_station_config, load_station_config
 from .fault_response import new_fault_response, request_fault_disable
@@ -62,6 +63,7 @@ class FactoryController:
         enable_watchdog: bool = True,
         enable_recording: bool = False,
         record_output: Path | str | None = None,
+        can_trace_root: Path | None = None,
     ) -> None:
         if isinstance(config, StationConfig):
             station_config = config
@@ -92,6 +94,7 @@ class FactoryController:
         self.enable_watchdog = bool(enable_watchdog)
         self.enable_recording = bool(enable_recording)
         self.record_output = Path(record_output) if record_output is not None else None
+        self.can_trace_root = can_trace_root
         if self.enable_recording and self.record_output is None:
             raise ValueError("record_output is required when recording is enabled")
 
@@ -568,6 +571,10 @@ class FactoryController:
                     completion_mode=completion_mode,
                     parking_pose_confirmed=parking_pose_confirmed,
                 )
+                socketcan = tuple(sorted({entry.interface for entry in self.config.entries
+                                          if entry.interface_type.lower() in {"can", "canfd"}}))
+                can_trace = (CanFaultTrace(self.can_trace_root, socketcan, test_id)
+                             if self.can_trace_root is not None and socketcan else None)
                 candidate = PlaybackController(
                     self.backend,
                     self.config,
@@ -584,6 +591,7 @@ class FactoryController:
                     on_complete=self._on_playback_complete,
                     completion_output=self.completion_output,
                     telemetry_hub=self.telemetry_hub,
+                    can_trace=can_trace,
                 )
                 previous_playback = self._playback
                 self._playback = candidate
@@ -851,13 +859,15 @@ class FactoryController:
             if not np.isfinite(sample.pos_rad):
                 raise FactoryControllerError(f"{phase} has non-finite feedback: id={sample.motor_id}")
 
-    def enter_protective_damping(self, reason: str, kd: float = 1.0, expected_generation=None):
+    def enter_protective_damping(self, reason: str, kd: float = 1.0, expected_generation=None,
+                                *, trigger_fault: FaultStatus | None = None):
         # Register before waiting on the transition lock. Ordinary shutdown
         # yields to any protection intent that precedes its final commit.
         with self._shutdown_intent_guard:
             self._protective_requests += 1
         try:
-            return self._enter_protective_damping(reason, kd, expected_generation)
+            return self._enter_protective_damping(reason, kd, expected_generation,
+                                                   trigger_fault=trigger_fault)
         finally:
             with self._shutdown_intent_guard:
                 self._protective_requests -= 1
@@ -884,7 +894,8 @@ class FactoryController:
         finally:
             self._damping_guard.release()
 
-    def _enter_protective_damping(self, reason: str, kd: float = 1.0, expected_generation=None, *, probe_owner=None):
+    def _enter_protective_damping(self, reason: str, kd: float = 1.0, expected_generation=None,
+                                 *, probe_owner=None, trigger_fault: FaultStatus | None = None):
         from .protective_damping import ProtectiveDamping
         with self._damping_guard:
             origin_generation=self.backend.control_generation if expected_generation is None else expected_generation
@@ -917,8 +928,11 @@ class FactoryController:
                     expected_generation=origin_generation,
                     limit_probe=probe_owner)
                 self._protective_damping = session
-                self._fault = FaultStatus(message=f'{reason}；保护阻尼 Kd={kd:g}，承重未确认',
-                    kind='OperatorControlLost' if reason=='operator lease expired' else 'SoftwareFaultProtectiveStop',timestamp_s=time.monotonic())
+                original = trigger_fault or FaultStatus(message=reason, timestamp_s=time.monotonic())
+                self._fault = replace(
+                    original, message=f'{reason}；保护阻尼 Kd={kd:g}，承重未确认',
+                    kind='OperatorControlLost' if reason=='operator lease expired' else 'SoftwareFaultProtectiveStop',
+                )
                 self._fault_response = {'playback_stop':'stopped','disable_request':'not_requested',
                     'disable_feedback':'unknown','safe_confirmed':False,'protective_damping':'requested'}
                 if self.state is not StationState.FAULT:
@@ -1480,7 +1494,8 @@ class FactoryController:
         origin_generation=self.backend.control_generation
         def transition():
             try:
-                self.enter_protective_damping(fault.message, kd=1.0,expected_generation=origin_generation)
+                self.enter_protective_damping(fault.message, kd=1.0,
+                                              expected_generation=origin_generation, trigger_fault=fault)
             except Exception as exc:
                 if self.backend.control_generation != origin_generation:
                     logger.warning('discarded stale protective fault transition')
@@ -1488,8 +1503,8 @@ class FactoryController:
                 logger.exception('software fault could not enter protective damping')
                 self._fault_response = new_fault_response()
                 request_fault_disable(self.backend,self._fault_response)
-                self._fault = FaultStatus(message=f'{fault.message}；保护阻尼不可用：{exc}',
-                    kind='ProtectiveDampingFailed',timestamp_s=time.monotonic())
+                self._fault = replace(fault, message=f'{fault.message}；保护阻尼不可用：{exc}',
+                                      kind='ProtectiveDampingFailed')
             finally:
                 with self._shutdown_intent_guard:
                     self._protective_fault_pending = False
@@ -1505,6 +1520,12 @@ class FactoryController:
     def _on_playback_fault(self, fault: FaultStatus) -> None:
         self._position_hold_stop.set()
         with self._lock:
+            # The asynchronous handoff may already have published the same
+            # incident with its protection outcome attached.
+            current = self._fault
+            if (current is not None and current.timestamp_s == fault.timestamp_s
+                    and current.kind in {"SoftwareFaultProtectiveStop", "ProtectiveDampingFailed"}):
+                return
             self._fault = fault
 
     def _set_fault(

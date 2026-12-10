@@ -77,6 +77,16 @@ def test_invalid_profile_never_silently_falls_back(mutation):
     with pytest.raises(ValueError):contract.pn_profile(row)
 
 
+@pytest.mark.parametrize('key', ['pn_0e79', 'pn_0e7a'])
+def test_new_pn_keys_require_current_script_even_on_an_old_signed_template(key):
+    row = v2()
+    row['entries'] = [dict(key=key, expected_raw=[93], tolerance_raw=0)]
+    with pytest.raises(ValueError, match='来源'):
+        contract.validate(row, published=True)
+    row['source_sha256'] = contract.SOURCE_SHA256
+    assert contract.validate(row, published=True) == row
+
+
 def test_pn_uint32_raw_not_serial_uint16_or_scaled_twice():
     row=v2()
     row['entries']=[dict(key='pn_0401',expected_raw=[200],tolerance_raw=0),

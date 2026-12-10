@@ -143,6 +143,7 @@ def main() -> None:
         shutil.copy2(SOURCE / "docs" / name, target_source / "docs" / name)
     shutil.copy2(SOURCE / "docs/CONTINUOUS_LIMIT_REPLAY.md", target_source / "docs/CONTINUOUS_LIMIT_REPLAY.md")
     shutil.copy2(SOURCE / "docs/DEVICE_TOOLS.md", target_source / "docs/DEVICE_TOOLS.md")
+    shutil.copy2(SOURCE / "docs/CAN_FAULT_TRACE.md", target_source / "docs/CAN_FAULT_TRACE.md")
     shutil.copy2(SOURCE / "docs/MODULE_LIMIT_CONTROL.md", target_source / "docs/MODULE_LIMIT_CONTROL.md")
     (target_source / "config/examples").mkdir(parents=True)
     shutil.copy2(SOURCE / "config/examples/motion_completion.unverified.yaml",
@@ -209,6 +210,7 @@ def main() -> None:
     shutil.copy2(SOURCE / "docs/LOCAL_CONTROL_BUILD.md", doc / "README.zh_CN.md")
     shutil.copy2(SOURCE / "docs/UBUNTU22_DEPLOYMENT.md", doc)
     shutil.copy2(SOURCE / "docs/LONG_RUN_SAFETY.md", doc)
+    shutil.copy2(SOURCE / "docs/CAN_FAULT_TRACE.md", doc)
     for name in ("MOTION_COMPLETION.md", "MUJOCO_COMPLETION.md", "SOFTWARE_UPDATES.md", "MOTOR_VERSIONS_AND_DOWNLOADS.md", "TORQUE_ESTIMATION_3.0.31.md", "OFFLINE_MOTOR_BUNDLE_3.0.32.md", "LIVE_LIMIT_PROBE_PILOT.md", "HMI_V1_IMPLEMENTATION.md", "LOCAL_EXECUTION_RECORDS.md", "COPY_UPDATE_DOWNLOAD_COMMAND.md"):
         shutil.copy2(SOURCE / "docs" / name, doc / name)
     examples = doc / "examples"

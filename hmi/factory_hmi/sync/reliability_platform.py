@@ -923,7 +923,8 @@ class ReliabilityUploaderWorker:
             raise ValueError("审批回执版本过期")
         state = {"PENDING": "pending_review", "APPROVED": "approved", "REJECTED": "rejected"}.get(status, "awaiting_classification")
         factory = detail.get("data_domain") == "FACTORY"
-        if factory and not status and detail.get("classification_state") == "CLASSIFIED":
+        if factory and not status and (detail.get("classification_state") == "CLASSIFIED"
+                                       or detail.get("factory_submission_ready") is True):
             state = "archived" if item.manifest.get("origin") == "HISTORY" else "needs_verification"
         classified = detail.get("classification_state") == "CLASSIFIED"
         self.outbox.update(item.execution_uuid, state=state, remote_state=status or ("CLASSIFIED" if classified else "UNCLASSIFIED"),
@@ -1129,7 +1130,8 @@ class ReliabilityUploaderWorker:
             self._reconcile_archive(item, detail, reason="历史 CSV 已核实归档，可查看曲线；缺少运行事实，不能送审或进入正式统计")
             return
         factory = detail.get("data_domain") == "FACTORY"
-        if detail.get("classification_state") != "CLASSIFIED":
+        if detail.get("classification_state") != "CLASSIFIED" and not (
+                factory and detail.get("factory_submission_ready") is True):
             self.outbox.update(producer, state="awaiting_classification", remote_state="UNCLASSIFIED", review_reason="中央归档已完成，等待补齐正式用例关联；后续仅对账，不自动送审", last_error="", next_attempt_at=time.time() + 30)
             return
         # Preserve the planned station in the first classification. A corrected

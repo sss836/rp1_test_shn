@@ -8,7 +8,8 @@ import hashlib
 import json
 import re
 
-SOURCE_SHA256 = '34f2214d52cf5e879e9ec169ec91725b22cdc99228a47d2671a491c9c85b0f3c'
+LEGACY_SOURCE_SHA256 = '34f2214d52cf5e879e9ec169ec91725b22cdc99228a47d2671a491c9c85b0f3c'
+SOURCE_SHA256 = '27a350372e098f977c131d9826632492e87b1263551713137d0fe8ac521b760f'
 MODELS = ('LRO_5550', 'LRO_6562', 'LRO_8462', 'LRO_10062')
 SCHEMA_V1 = 'rp1-motor-parameters-v1'
 SCHEMA_V2 = 'rp1-motor-parameters-v2'
@@ -24,7 +25,10 @@ SPECS = {
  'cur': (0x1c,0x0a,10,True,False,'A','电流编码范围；电流定义须核实'),
  'can_timeout': (0x1f,0x0b,1,False,True,'ms','CAN超时；0=关闭保护'),
 }
-PN_NUMBERS = (0x0401,0x0402,0x0403,0x0407,0x0e05,0x0eb2,0x0f09,0x0f0a,0x0e71)
+LEGACY_PN_NUMBERS = (0x0401,0x0402,0x0403,0x0407,0x0e05,0x0eb2,0x0f09,0x0f0a,0x0e71)
+
+ADDED_PN_NUMBERS = (0x0e79, 0x0e7a)
+PN_NUMBERS = LEGACY_PN_NUMBERS + ADDED_PN_NUMBERS
 
 def canonical(value):
     return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=False).encode()
@@ -50,7 +54,7 @@ def validate(value, *, published=False):
         fields.add('protocol_profile')
     if set(value)!=fields or schema not in (SCHEMA_V1,SCHEMA_V2):
         raise ValueError('参数模板类型或字段无效')
-    if schema==SCHEMA_V2 and (value['protocol_profile']!=PN_SCRIPT_PROFILE or value['source_sha256']!=SOURCE_SHA256):
+    if schema==SCHEMA_V2 and (value['protocol_profile']!=PN_SCRIPT_PROFILE or value['source_sha256'] not in (LEGACY_SOURCE_SHA256, SOURCE_SHA256)):
         raise ValueError('Pn脚本兼容配置必须使用已确认的协议及脚本来源SHA256')
     if not re.fullmatch('[0-9a-f]{32}',str(value['template_id'])) or value['model'] not in MODELS:
         raise ValueError('模板编号或型号无效')
@@ -75,6 +79,8 @@ def validate(value, *, published=False):
     for row in entries:
         if not isinstance(row,dict) or set(row)!={'key','expected_raw','tolerance_raw'}:raise ValueError('参数只接受预期原始整数和绝对容差')
         key=row['key']; s=spec(key)
+        if s['pn'] in ADDED_PN_NUMBERS and value['source_sha256'] != SOURCE_SHA256:
+            raise ValueError('新增 Pn 编号须匹配包含该参数的脚本来源 SHA256')
         if key in keys:raise ValueError('重复参数')
         keys.add(key)
         raw=row['expected_raw']; low=-32768 if s['signed'] else 0

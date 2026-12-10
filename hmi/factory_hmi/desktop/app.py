@@ -99,6 +99,7 @@ from factory_hmi.desktop.case_filter import (
     start_decision,
 )
 from factory_hmi.desktop.sample_selector import SampleSelector
+from factory_hmi.desktop.site_exit import request_site_exit, site_exit_command
 from factory_hmi.desktop.operator_review import analysis_text, measured_lines, review_package
 from factory_hmi.desktop.table_models import (
     GridTableModel,
@@ -228,6 +229,8 @@ class FactoryMainWindow(QMainWindow):
         self._new_window_fd = new_window_fd
         self._close_reply: QNetworkReply | None = None
         self._close_verified = False
+        self._station_release_blocked = False
+        self._site_exit_pending = False
         self._close_timer = QTimer(self)
         self._close_timer.setTimerType(Qt.TimerType.PreciseTimer)
         self._close_timer.setSingleShot(True)
@@ -411,6 +414,11 @@ class FactoryMainWindow(QMainWindow):
         self.global_fault.setMinimumHeight(32)
         self.global_fault.setWordWrap(True)
         body_layout.addWidget(self.global_fault)
+        self.site_exit_button = QPushButton("现场隔离后退出上位机")
+        self.site_exit_button.setObjectName("criticalOutlineButton")
+        self.site_exit_button.clicked.connect(self._confirm_site_exit)
+        self.site_exit_button.hide()
+        body_layout.addWidget(self.site_exit_button, alignment=Qt.AlignmentFlag.AlignLeft)
 
         self.tabs = PageStack()
         self.tabs.setObjectName("mainTabs")
@@ -2475,6 +2483,11 @@ class FactoryMainWindow(QMainWindow):
         if self._closing:
             return
         detail = str(exc.detail or "") if isinstance(exc, GatewayError) else ""
+        if "device cleanup quarantined" in detail:
+            self._station_release_blocked = True
+            if not quiet:
+                self._explain_blocked_release()
+            return
         primary_detail, protection_marker, protection = detail.partition("\n本次故障保护：")
         if quiet and action in {"同步状态", "刷新状态"} and detail == "尚无新鲜工位快照":
             if self._last_ws_status_at is None or time.monotonic() - self._last_ws_status_at >= STATUS_SILENCE_S:
@@ -2707,7 +2720,7 @@ class FactoryMainWindow(QMainWindow):
     @staticmethod
     def _software_diagnostics_by_motor(
         snapshot: Mapping[str, Any],
-    ) -> dict[int, str]:
+    ) -> dict[tuple[str, int], str]:
         fault = snapshot.get("global_fault", snapshot.get("fault"))
         diagnoses: Any = None
         if isinstance(fault, Mapping):
@@ -2728,7 +2741,7 @@ class FactoryMainWindow(QMainWindow):
             "persistent_high_torque": "持续高力矩",
             "temperature_rise": "温升异常",
         }
-        result: dict[int, list[str]] = {}
+        result: dict[tuple[str, int], list[str]] = {}
         for raw_diagnosis in diagnoses:
             if not isinstance(raw_diagnosis, Mapping):
                 continue
@@ -2749,7 +2762,7 @@ class FactoryMainWindow(QMainWindow):
                 "",
             )
             if age_evidence:
-                label = f"{label}：{age_evidence}"
+                label = f"{label}：{age_evidence.replace('minimum feedback age=', '至少 ').replace('feedback age=', '')}"
 
             raw_ids = raw_diagnosis.get("affected_motor_ids", [])
             motor_ids: list[int] = []
@@ -2773,8 +2786,13 @@ class FactoryMainWindow(QMainWindow):
                 match = re.search(r"motor:(\d+)", suspected)
                 if match:
                     motor_ids.append(int(match.group(1)))
+            bus = str(raw_diagnosis.get("bus") or "")
+            if not bus and rule == "multi_motor_bus_stale":
+                component = str(raw_diagnosis.get("suspected_component", ""))
+                if component.startswith("communication_bus:"):
+                    bus = component.split(":", 1)[1]
             for motor_id in motor_ids:
-                bucket = result.setdefault(motor_id, [])
+                bucket = result.setdefault((bus, motor_id), [])
                 if label not in bucket:
                     bucket.append(label)
         return {motor_id: "；".join(items) for motor_id, items in result.items()}
@@ -2784,6 +2802,10 @@ class FactoryMainWindow(QMainWindow):
             snapshot = dict(snapshot["snapshot"])
         if refresh_state:
             self._last_snapshot = snapshot
+            lease = snapshot.get("lease")
+            if (isinstance(lease, Mapping) and lease.get("quarantined") is False
+                    and snapshot.get("state") != "closing"):
+                self._station_release_blocked = False
             self._render_platform_presence(snapshot.get("platform"))
         module_name = self._active_limb or self._selected_limb()
         robot_name = self.robot_id.text().strip()
@@ -2824,6 +2846,8 @@ class FactoryMainWindow(QMainWindow):
                     if isinstance(item, Mapping)
                 ]
         software_diagnostics = self._software_diagnostics_by_motor(snapshot)
+        fault = snapshot.get("global_fault", snapshot.get("fault"))
+        fault_stamp = finite_number(fault.get("timestamp_s")) if isinstance(fault, Mapping) else None
         station = snapshot.get("station")
         station_state = (
             str(station.get("state", "")).lower()
@@ -2890,25 +2914,13 @@ class FactoryMainWindow(QMainWindow):
                 feedback_age = measured_age if refresh_state else f"≥{measured_age:.3f}"
             stale = bool(read_error) or measured_age > DISPLAY_STALE_S
             motor_id = self._pick(motor, "motor_id", "id")
+            motor_bus = str(self._pick(motor, "bus", "can", "interface", default="") or "")
+            live_diagnostic = str(self._pick(motor, "software_diagnosis", default="正常"))
             try:
-                diagnostic = software_diagnostics.get(
-                    int(motor_id),
-                    str(
-                        self._pick(
-                            motor,
-                            "software_diagnosis",
-                            default="正常",
-                        )
-                    ),
-                )
+                diagnostic = software_diagnostics.get((motor_bus, int(motor_id))) or software_diagnostics.get(
+                    ("", int(motor_id)), live_diagnostic)
             except (TypeError, ValueError):
-                diagnostic = str(
-                    self._pick(
-                        motor,
-                        "software_diagnosis",
-                        default="正常",
-                    )
-                )
+                diagnostic = live_diagnostic
             feedback_timestamp = finite_number(motor.get("timestamp_s"))
             never_received = (
                 "timestamp_s" in motor and (feedback_timestamp is None or feedback_timestamp <= 0.)
@@ -2931,7 +2943,8 @@ class FactoryMainWindow(QMainWindow):
                 diagnostic += "；反馈读取失败"
             elif stale and local_gap > DISPLAY_STALE_S:
                 diagnostic += "；状态数据已过期"
-            if diagnostic.startswith("通信反馈超时") and not stale:
+            if ("通信反馈超时（触发时）" in diagnostic and not stale and feedback_timestamp is not None
+                    and fault_stamp is not None and feedback_timestamp > fault_stamp):
                 diagnostic += "；当前反馈已恢复"
             profile = motor.get("lro_protocol_profile")
             if profile is None and motor.get("feedback_header") is not None and not stale:
@@ -3482,6 +3495,7 @@ class FactoryMainWindow(QMainWindow):
 
     def _render_fault(self, snapshot: Mapping[str, Any]) -> None:
         self._last_motor_fault_snapshot = dict(snapshot)
+        self._refresh_site_exit(snapshot)
         fault = snapshot.get("global_fault", snapshot.get("fault"))
         if not fault:
             text, style = "●  全局故障：无", "faultBarOk"
@@ -3509,6 +3523,18 @@ class FactoryMainWindow(QMainWindow):
                                      ("处置", action), ("置信度", confidence)):
                     if value:
                         parts.append(f"{label}：{value}")
+                trace = fault.get("can_trace_file")
+                playback = snapshot.get("playback")
+                capture = playback.get("can_trace") if isinstance(playback, Mapping) else None
+                if isinstance(trace, str) and isinstance(capture, Mapping) and capture.get("file") == trace:
+                    trace_state = capture.get("state")
+                    if trace_state == "failed":
+                        parts.append("CAN 原始帧保存失败，详情见网关日志")
+                    elif trace_state in {"saved", "unavailable"}:
+                        label = "CAN 原始帧" if trace_state == "saved" else "CAN 抓取不可用，详情"
+                        parts.append(f"{label}：can-fault-traces/{trace}")
+                    else:
+                        parts.append("正在保存故障前后的 CAN 原始帧")
                 text = "⚠  全局故障  |  " + "  |  ".join(parts or ["未提供故障描述"])
             else:
                 text = f"⚠  全局故障：{fault}"
@@ -4743,6 +4769,9 @@ class FactoryMainWindow(QMainWindow):
         self._poll_snapshot()
 
     def _disconnect(self) -> None:
+        if self._release_blocked(self._last_snapshot):
+            self._explain_blocked_release()
+            return
         protection = ((self._last_snapshot or {}).get("station") or {}).get("protective_damping") or {}
         protected = protection.get("active") is True
         revoked = ((self._last_snapshot or {}).get("lease") or {}).get("revoked") is True
@@ -5020,17 +5049,18 @@ class FactoryMainWindow(QMainWindow):
         if not username or not password:
             QMessageBox.warning(self, "信息不完整", "请输入操作员账号和密码。")
             return
-        self._save_local_bench()
         self.diagnostics_page.revoke()
         station_id = self.platform_station_id.text().strip()
+
+        def login():
+            if station_id and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", station_id):
+                self.client.set_platform_bench(station_id)
+            return self.client.platform_login(username, password, station_id=station_id)
+
         self.platform_login_button.setEnabled(False)
         self._run_rest(
             "登录测试平台",
-            lambda: self.client.platform_login(
-                username,
-                password,
-                station_id=station_id,
-            ),
+            login,
             self._platform_login_ok,
             on_finished=lambda: self.platform_login_button.setEnabled(True),
         )
@@ -6263,6 +6293,9 @@ class FactoryMainWindow(QMainWindow):
             QTimer.singleShot(0, self._confirm_preflight)
 
     def _software_disable(self) -> None:
+        if self._release_blocked(self._last_snapshot):
+            self._explain_blocked_release()
+            return
         protection = ((self._last_snapshot or {}).get("station") or {}).get("protective_damping") or {}
         protected = protection.get("active") is True
         revoked = ((self._last_snapshot or {}).get("lease") or {}).get("revoked") is True
@@ -6573,7 +6606,7 @@ class FactoryMainWindow(QMainWindow):
             self._finish_window_close(event)
             return
         event.ignore()
-        if self._close_reply is not None:
+        if self._close_reply is not None or self._site_exit_pending:
             return
         protection = ((self._last_snapshot or {}).get("station") or {}).get("protective_damping") or {}
         if protection.get("active") is True:
@@ -6592,6 +6625,64 @@ class FactoryMainWindow(QMainWindow):
             return
 
         self._request_station_close()
+
+    def _release_blocked(self, snapshot: Mapping[str, Any]) -> bool:
+        lease = snapshot.get("lease")
+        return self._station_release_blocked or (
+            isinstance(lease, Mapping) and lease.get("quarantined") is True
+        )
+
+    def _refresh_site_exit(self, snapshot: Mapping[str, Any]) -> None:
+        if not self._release_blocked(snapshot):
+            self.site_exit_button.hide()
+            return
+        available = (self._new_window_fd is not None and is_loopback_gateway(self.client.base_url)
+                     and bool(os.environ.get("RP1_HMI_LAUNCHER_PATH")))
+        self.site_exit_button.setVisible(available)
+        self.site_exit_button.setEnabled(not self._site_exit_pending and self._close_reply is None)
+
+    def _explain_blocked_release(self) -> None:
+        self._refresh_site_exit(self._last_snapshot)
+        self._show_station_close_status("工位释放失败。恢复反馈后可重试关闭，现场隔离确认后可退出上位机。")
+        QMessageBox.warning(
+            self, "工位释放未确认",
+            "上次关闭未确认电机失能，网关仍保留工位。恢复电机反馈后，可再次关闭窗口。\n"
+            "若已按现场流程隔离共享柜及受影响工位，请在本机使用「现场隔离后退出上位机」。",
+        )
+
+    def _confirm_site_exit(self) -> None:
+        if (self._site_exit_pending or self._close_reply is not None
+                or not self._release_blocked(self._last_snapshot)):
+            return
+        command = site_exit_command(self.client.base_url, self._new_window_fd is not None)
+        if command is None:
+            self._show_station_close_status("请在运行上位机的现场电脑上确认并退出。")
+            return
+        answer = QMessageBox.warning(
+            self, "确认现场隔离后退出",
+            "该操作会退出本机上位机及其全部窗口。请逐项确认以下现场状态。\n\n"
+            "• 共享配电柜及所有受影响工位均已停测，电机已失能。\n"
+            "• 手臂及其他机械负载已可靠支撑。\n"
+            "• 柜内、外部及独立供电均已切断，残余能量已释放。\n\n"
+            "只有全部确认后才选择 Yes，否则选择 Cancel。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+            QMessageBox.StandardButton.Cancel,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._site_exit_pending = True
+        self._refresh_site_exit(self._last_snapshot)
+        self._show_station_close_status("现场隔离退出已请求，正在等待上位机释放工位…")
+        self._run_rest("现场隔离退出", lambda: request_site_exit(command), quiet=True,
+                       on_failure=self._site_exit_failed, on_finished=self._site_exit_finished)
+
+    def _site_exit_failed(self, exc: Exception) -> None:
+        self._show_station_close_status(f"现场隔离退出未完成：{exc}")
+        QMessageBox.warning(self, "现场隔离退出未完成", str(exc))
+
+    def _site_exit_finished(self) -> None:
+        self._site_exit_pending = False
+        self._refresh_site_exit(self._last_snapshot)
 
     def _request_station_close(self) -> None:
         self._show_station_close_status("正在核实本窗口工位已停止并释放…")
@@ -6613,6 +6704,7 @@ class FactoryMainWindow(QMainWindow):
             self._show_station_close_status("无法发送工位释放请求，窗口保持打开。")
             return
         self._close_reply = reply
+        self._refresh_site_exit(self._last_snapshot)
         reply.finished.connect(lambda: self._station_close_finished(reply))
         self._close_timer.start()
 
@@ -6627,6 +6719,7 @@ class FactoryMainWindow(QMainWindow):
             self._show_station_close_status("关窗确认超时，窗口保持打开。再次关闭可核对释放结果。")
             reply.abort()
             reply.deleteLater()
+            self._refresh_site_exit(self._last_snapshot)
 
     def _station_close_finished(self, reply: QNetworkReply) -> None:
         if self._close_reply is not reply:
@@ -6644,15 +6737,20 @@ class FactoryMainWindow(QMainWindow):
                     and isinstance(result, Mapping) and payload.get("ok") is True
                     and result.get("released") is True):
                 self._close_verified = True
+                self._station_release_blocked = False
                 self._lease_enabled = False
             else:
                 detail = payload.get("detail") if isinstance(payload, Mapping) else None
                 if isinstance(detail, Mapping):
                     detail = detail.get("message") or detail.get("detail")
                 reason = detail[:120] if isinstance(detail, str) and status in {409, 503} else ""
+                if status == 409 and isinstance(detail, str) and (
+                        "失能反馈未确认" in detail or "device cleanup quarantined" in detail):
+                    self._station_release_blocked = True
                 self._show_station_close_status("工位释放未确认，窗口保持打开。" + (" " + reason if reason else ""))
         finally:
             reply.deleteLater()
+        self._refresh_site_exit(self._last_snapshot)
         if self._close_verified:
             QTimer.singleShot(0, self, self.close)
 

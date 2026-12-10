@@ -362,6 +362,8 @@ class FactoryService:
                 station_config,
                 motor_backend,
                 enable_recording=False,
+                can_trace_root=self.report_manager.data_root / "can-fault-traces"
+                if backend == "motors_py" else None,
             )
             self._zeroing = None
             self._backend_name = backend

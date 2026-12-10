@@ -10,14 +10,14 @@ from shiboken6 import isValid
 from factory_hmi.core.parameter_reference import (CATALOG_PATH, CATALOG_SHA256, DOCUMENTATION_ZIP_SHA256,
     _validated_catalog, describe_reference, reference_for_parameter, reference_text)
 from factory_hmi.core.motor_parameter_transport import decode
-from factory_hmi.motor_parameter_contract import PN_NUMBERS, MODELS, sha
+from factory_hmi.motor_parameter_contract import LEGACY_PN_NUMBERS, MODELS, sha
 from test_module_parameters import finish, make
 from test_module_parameters_desktop import dialog
 
 
 def test_nine_reference_definitions_keep_transport_scope_and_source():
-    assert len(PN_NUMBERS) == 9
-    for number in PN_NUMBERS:
+    assert len(LEGACY_PN_NUMBERS) == 9
+    for number in LEGACY_PN_NUMBERS:
         reference = reference_for_parameter(f'pn_{number:04x}')
         assert reference['status'] == 'reference_only' and reference['can_applicability'] == 'unverified'
         assert reference['transport'] == 'usb_serial_membus'
@@ -28,6 +28,7 @@ def test_nine_reference_definitions_keep_transport_scope_and_source():
         assert not set(reference['parameter_set_ids']) & set(MODELS)
         assert len(reference['library_sources']) == 4
         assert not {'actual', 'expected_raw', 'applicability', 'confirmation', 'published_by'} & reference.keys()
+    assert reference_for_parameter('pn_0e79') is None and reference_for_parameter('pn_0e7a') is None
     assert reference_for_parameter('kt') is None and reference_for_parameter('pn_ffff') is None
 
 

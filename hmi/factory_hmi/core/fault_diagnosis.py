@@ -76,15 +76,17 @@ class FaultDiagnosisEngine:
         *,
         heartbeat_age_s: float | None = None,
         now_s: float | None = None,
+        stale_seconds: float | None = None,
     ) -> list[FaultDiagnosis]:
         now = time.monotonic() if now_s is None else float(now_s)
+        stale_seconds = self.thresholds.stale_seconds if stale_seconds is None else stale_seconds
         current = list(samples)
         result: list[FaultDiagnosis] = []
 
         stale_by_bus: dict[str, list[MotorSample]] = defaultdict(list)
         for sample in current:
             sample = sample.with_feedback_age(now)
-            if sample.feedback_age_s >= self.thresholds.stale_seconds:
+            if sample.feedback_age_s >= stale_seconds:
                 stale_by_bus[sample.bus or "unknown"].append(sample)
                 self._high_torque_since.pop(sample.index, None)
                 self._temperatures.pop(sample.index, None)
@@ -187,6 +189,7 @@ class FaultDiagnosisEngine:
                     severity="critical",
                     confidence=0.85,
                     rule="multi_motor_bus_stale",
+                    bus=bus,
                     affected_motor_ids=tuple(
                         int(item.motor_id) for item in stale_samples
                     ),
@@ -202,12 +205,13 @@ class FaultDiagnosisEngine:
                         suspected_component=self._motor_label(sample),
                         evidence=(
                             f"feedback age={sample.feedback_age_s:.3f} s",
-                            f"threshold={self.thresholds.stale_seconds:.3f} s",
+                            f"threshold={stale_seconds:.3f} s",
                         ),
                         action="Stop motion and inspect this motor's link, power, and feedback path.",
                         severity="critical",
                         confidence=0.7,
                         rule="single_motor_stale",
+                        bus=sample.bus or None,
                         affected_motor_ids=(int(sample.motor_id),),
                     )
                 )

@@ -381,6 +381,7 @@ class DesktopChildren:
                 cwd=self.root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=dict(self.env, RP1_HMI_ACTIVATION_SOCKET=str(address),
                          RP1_HMI_STATION_CONFIG_DIR=str(self.root / "config/stations"),
+                         RP1_HMI_LAUNCHER_PATH=str(Path(__file__).resolve()),
                          RP1_HMI_NEW_WINDOW_FD=str(self.write_fd)),
                 pass_fds=(self.write_fd,),
             )
@@ -671,9 +672,12 @@ def main() -> int:
                         help="仅用于 stop。确认共享柜和全部受影响工位已现场隔离，"
                              "测试已停止、电机已失能、机械负载已安全支撑，"
                              "柜内、外部及独立供电均已切断，再退出 HMI。")
+    parser.add_argument("--expected-launcher", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.site_isolated and args.action != "stop":
         parser.error("--site-isolated 仅用于 stop")
+    if args.expected_launcher and not args.site_isolated:
+        parser.error("--expected-launcher 仅用于现场隔离退出")
     if not math.isfinite(args.lease_timeout) or not 0 < args.lease_timeout <= 300:
         parser.error("--lease-timeout must be finite and in (0, 300] seconds")
     if not 1024 <= args.port <= 65535:
@@ -695,6 +699,8 @@ def main() -> int:
     if args.action == "stop":
         if data:
             if args.site_isolated:
+                if args.expected_launcher and args.expected_launcher != f'{data["pid"]}:{data["start"]}':
+                    raise RuntimeError("上位机实例已变化，请在当前窗口重新确认现场隔离。")
                 request_site_isolated_stop(root, data)
             else:
                 os.kill(int(data["pid"]), signal.SIGTERM)

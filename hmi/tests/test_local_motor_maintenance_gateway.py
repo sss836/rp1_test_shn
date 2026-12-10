@@ -329,3 +329,21 @@ def test_local_firmware_import_and_108_to_109_run_without_platform(offline_app, 
                 assert verified["skipped_targets"][0]["index"] == 1
 
     asyncio.run(run())
+
+
+def test_local_target_file_routes_without_device_or_platform(offline_app):
+    import httpx
+    path = '/api/v1/motor-parameters/local-targets/LRO_5550'
+    async def run():
+        transport = httpx.ASGITransport(app=offline_app, client=('127.0.0.1', 4000))
+        async with httpx.AsyncClient(transport=transport, base_url='http://local') as client:
+            assert (await client.get(path, headers=WINDOW_HEADER)).status_code == 403
+            profile = (await client.get(path, headers=LOCAL_HEADERS)).json()['result']
+            payload = dict(revision=profile['revision'], values=dict(profile['values'], kt=[199]))
+            assert (await client.put(path, json=payload, headers=WINDOW_HEADER)).status_code == 403
+            with offline_app.state.motor_maintenance_guard:
+                assert (await client.put(path, json=payload, headers=LOCAL_HEADERS)).status_code == 409
+            assert (await client.put(path, json=payload, headers=LOCAL_HEADERS)).status_code == 200
+            assert (await client.get(path, headers=LOCAL_HEADERS)).json()['result']['values']['kt'] == [199]
+            assert (await client.put(path, json=payload, headers=LOCAL_HEADERS)).status_code == 409
+    asyncio.run(run())

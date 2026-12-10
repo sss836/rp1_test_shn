@@ -81,7 +81,7 @@ class SampleSelector(QComboBox):
         pass
 
     def update_choices(self, samples: list[dict], limb: str, online: bool, factory_mode: bool = False) -> None:
-        choices = sample_choices(samples, limb) if online and not factory_mode else []
+        choices = (samples if factory_mode else sample_choices(samples, limb)) if online else []
         signature = (online, factory_mode, limb, tuple((item.get('code'), bool(item.get('running'))) for item in choices)) if online else (False, factory_mode)
         if signature == self._choices_signature:
             return
@@ -104,7 +104,12 @@ class SampleSelector(QComboBox):
             index = self.findData(previous)
             self.setCurrentIndex(max(0, index))
         else:
-            self._choice_model.replace([])
+            self._choice_model.replace([
+                (str(item["code"]) + (" 在运行" if item.get("running") else ""),
+                 str(item["code"]), not bool(item.get("running")))
+                for item in choices if item.get("code")
+            ])
+            self.setCurrentIndex(-1)
             self.setEditText(previous)
             self.setPlaceholderText('工厂 SN（保留大小写及前导零）' if factory_mode else '离线可自由填写样机编号')
         self.blockSignals(False)

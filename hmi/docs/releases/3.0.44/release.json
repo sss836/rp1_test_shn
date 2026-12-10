@@ -1,0 +1,17 @@
+{
+  "manifest": {
+    "schema_version": "rp1-hmi-release-v1",
+    "release_id": "e61a46a23dcb4298a49d48fb4d559a99",
+    "version": "3.0.44+ubuntu24.04",
+    "os_id": "ubuntu",
+    "os_version": "24.04",
+    "architecture": "amd64",
+    "package_name": "rp1-test-hmi",
+    "filename": "rp1-test-hmi_3.0.44+ubuntu24.04_amd64.deb",
+    "size_bytes": 359085852,
+    "sha256": "5b82bdde2ebe33daaf1cde26096d97f818e50820ecbd40e3c47267a5148e0804",
+    "notes": "工厂老化模式可使用量产测试账号。支持台架工位上报、工厂样机查询和核实后提交结果。",
+    "published_at": "2026-12-10T02:54:17.276880+00:00"
+  },
+  "signature": "WDNlKxttg8voRPb4m1hrvHRw2ayC2UC21aBN6cG4OCqhjpkxVp07j1eLi+RyKsYBM5d1Fl9JIPz/Upa8IUUkAg=="
+}

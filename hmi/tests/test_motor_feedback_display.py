@@ -245,3 +245,28 @@ def test_unknown_code_and_no_frame_do_not_display_zero(window):
 def test_fault_seven_label_follows_verified_profile(window, profile, label):
     receive(window, error_id=7, lro_protocol_profile=profile)
     assert label in cell(window, 12) and "DRV_ERROR" not in cell(window, 12)
+
+
+def test_timeout_history_and_recovery_survive_protection(window):
+    def render(timestamp, *, read_error=None):
+        window._render_snapshot({
+            "state": "fault", "timestamp_s": 20.15, "feedback_read_error": read_error,
+            "station": {"state": "fault", "motors_discovered": True},
+            "fault": {"message": "保护阻尼 Kd=1", "timestamp_s": 20., "diagnoses": [
+                {"rule": "multi_motor_bus_stale", "bus": "can0",
+                 "affected_motor_ids": [6, 7], "evidence": ["minimum feedback age=2.004 s"]},
+            ]},
+            "motors": [{"bus": bus, "motor_id": node, "timestamp_s": timestamp,
+                        "feedback_age_s": .05, "error_id": 0}
+                       for bus, node in (("can0", 6), ("can0", 7), ("can1", 6))],
+        })
+        return [window.motor_table_model.index(i, 16).data(Qt.DisplayRole) for i in range(3)]
+
+    held = render(19.99)
+    assert all("通信反馈超时（触发时）" in row and "已恢复" not in row for row in held[:2])
+    assert held[2] == "正常"
+    recovered = render(20.10)
+    assert all("通信反馈超时（触发时）" in row and "当前反馈已恢复" in row for row in recovered[:2])
+    assert recovered[2] == "正常"
+    interrupted = render(20.10, read_error="读取失败")
+    assert all("已恢复" not in row and "读取失败" in row for row in interrupted[:2])

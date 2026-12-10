@@ -410,3 +410,22 @@ def test_factory_unclassified_curve_only_never_submits(local_record):
     worker.process_once()
     assert service.outbox.get(ID).state == "awaiting_classification"
     assert not any(call[0] == "submit" for call in client.calls)
+
+
+def test_factory_verified_aging_can_submit_when_platform_confirms_readiness(local_record):
+    service, _report, review = local_record
+
+    class FactoryAgingClient(FactoryArchiveClient):
+        def archive_action(self, archive_id, action, payload, key):
+            detail = super().archive_action(archive_id, action, payload, key)
+            if action == "verification":
+                self.detail["factory_submission_ready"] = True
+                return deepcopy(self.detail)
+            return detail
+
+    client = FactoryAgingClient()
+    client.formal_context_available = False
+    worker = worker_for(service, review, client)
+    worker.process_once()
+    assert service.outbox.get(ID).state == "pending_review"
+    assert sum(call[0] == "submit" for call in client.calls) == 1

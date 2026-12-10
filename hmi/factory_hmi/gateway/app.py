@@ -1766,6 +1766,37 @@ def create_app(
         except (ValueError, RuntimeError, OSError) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.get("/api/v1/motor-parameters/local-targets/{model}")
+    def local_target_values(model: str, request: Request, x_rp1_client_id: str | None = Header(default=None),
+                            x_rp1_operator_token: str | None = Header(default=None)):
+        require_token(x_rp1_operator_token)
+        require_local_maintenance(request, x_rp1_client_id)
+        from factory_hmi.core.local_motor_targets import LocalMotorTargets
+        try:
+            store = LocalMotorTargets(hub.data_root / "motor-parameter-templates")
+            return {"ok": True, "result": store.profile(model)}
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.put("/api/v1/motor-parameters/local-targets/{model}")
+    def save_local_target_values(model: str, payload: dict, request: Request,
+                                 x_rp1_client_id: str | None = Header(default=None),
+                                 x_rp1_operator_token: str | None = Header(default=None)):
+        require_token(x_rp1_operator_token)
+        require_local_maintenance(request, x_rp1_client_id)
+        if set(payload) != {"revision", "values"}:
+            raise HTTPException(422, "仅接受当前编辑版本和该型号的目标值")
+        from factory_hmi.core.local_motor_targets import LocalMotorTargets
+        if not app.state.motor_maintenance_guard.acquire(blocking=False):
+            raise HTTPException(409, "请等待本机维护任务结束后再保存目标")
+        try:
+            store = LocalMotorTargets(hub.data_root / "motor-parameter-templates")
+            return {"ok": True, "result": store.save(model, payload["revision"], payload["values"])}
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, str(exc)) from exc
+        finally:
+            app.state.motor_maintenance_guard.release()
+
     @app.get("/api/v1/motor-parameters/{index}/templates")
     def parameter_templates(index: int, request: Request, x_rp1_client_id: str | None = Header(default=None),
                             x_rp1_operator_token: str | None = Header(default=None), local: bool = False):

@@ -35,6 +35,7 @@ from ._legacy import (
     trajectory_target_at,
 )
 from .backend import MotorBackend
+from .can_fault_trace import CanFaultTrace
 from .fault_response import new_fault_response, request_fault_disable
 from .fault_diagnosis import DiagnosisThresholds, FaultDiagnosisEngine
 from .state_machine import InvalidStateTransition, StationStateMachine
@@ -212,6 +213,7 @@ class PlaybackController:
         on_complete: Callable[[], None] | None = None,
         completion_output: Path | str | None = None,
         telemetry_hub: Any = None,
+        can_trace: CanFaultTrace | None = None,
     ) -> None:
         if len(backend.entries) != len(config.entries):
             raise ValueError("backend motor count does not match station config")
@@ -238,6 +240,7 @@ class PlaybackController:
         # at the 200 Hz command rate.
         self.record_rate_hz = actual_record_rate_hz
         self.telemetry_hub = telemetry_hub
+        self.can_trace = can_trace
         self.test_id = test_id
         self.robot_id = robot_id
         self.on_fault = on_fault
@@ -455,6 +458,8 @@ class PlaybackController:
     def signal_fault(self, fault: FaultStatus) -> None:
         # Supervisor publication never waits for a command/snapshot lock.
         self._stop_event.set()
+        if self.can_trace is not None:
+            fault.can_trace_file = self.can_trace.trigger(fault, self._last_samples)
         self._fault = fault
         self._progress.outcome = "fault"
         self._completion.update(phase="fault", active=False, alarm=fault.message)
@@ -507,6 +512,7 @@ class PlaybackController:
                 },
                 "heartbeat_age_s": self.heartbeat.age(),
                 "fault": self._fault.to_dict() if self._fault else None,
+                "can_trace": self.can_trace.status() if self.can_trace else None,
                 "ended_at": self._ended_at,
                 "record_error": self._record_error,
                 "stop_reason": self._stop_reason,
@@ -523,6 +529,15 @@ class PlaybackController:
             return list(self._record_samples)
 
     def _run(self) -> None:
+        try:
+            if self.can_trace is not None:
+                self.can_trace.start()
+            self._run_playback()
+        finally:
+            if self.can_trace is not None:
+                self.can_trace.finish()
+
+    def _run_playback(self) -> None:
         recorder: MotorTelemetryRecorder | None = None
         watchdog: MotorFeedbackWatchdog | None = None
         terminal_outcome = "completed"
@@ -928,9 +943,13 @@ class PlaybackController:
             return now
         return next_tick
 
+    @property
+    def _feedback_stale_seconds(self) -> float:
+        return (self._parameters.feedback_stale_seconds if self._parameters is not None
+                else self._diagnosis.thresholds.stale_seconds)
+
     def _validate_feedback(self, samples: list[MotorSample]) -> None:
-        stale_seconds = (self._parameters.feedback_stale_seconds if self._parameters is not None
-                         else self._diagnosis.thresholds.stale_seconds)
+        stale_seconds = self._feedback_stale_seconds
         if len(samples) != len(self.config.entries):
             raise PlaybackError("电机反馈数量不完整")
         for sample in samples:
@@ -1122,6 +1141,7 @@ class PlaybackController:
         diagnoses = self._diagnosis.diagnose(
             samples,
             heartbeat_age_s=self.heartbeat.age(),
+            stale_seconds=self._feedback_stale_seconds,
         )
         fault = FaultStatus(
             message=str(exc),
@@ -1129,6 +1149,8 @@ class PlaybackController:
             timestamp_s=time.monotonic(),
             diagnoses=diagnoses,
         )
+        if self.can_trace is not None:
+            fault.can_trace_file = self.can_trace.trigger(fault, samples)
         with self._lock:
             self._fault = fault
             self._completion.update(phase="fault", active=False, alarm=str(exc))

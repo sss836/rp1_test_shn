@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from urllib import parse,request
 
+from factory_hmi.core.local_motor_targets import LocalMotorTargets
 from factory_hmi.core.motor_parameters import parameter_template_applicable
 from factory_hmi.core.production_parameters import production_record
 from factory_hmi.motor_parameter_catalog import MAX_CATALOG_BYTES, read_catalog_json, verify_catalog
@@ -63,7 +64,7 @@ class LocalTemplates:
             # The package's exact script is an independent source. A damaged
             # imported catalog does not change or authorize any of its values.
             installed = []
-        return ([builtin] if builtin else []) + [row for row in installed
+        return ([LocalMotorTargets(self.root).apply(builtin)] if builtin else []) + [row for row in installed
                 if parameter_template_applicable(row["template"], observation, local=True)]
 
     def get(self, template_id, observation):

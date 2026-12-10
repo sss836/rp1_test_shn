@@ -754,6 +754,13 @@ class GatewayClient:
         suffix = "?local=true" if local else ""
         return self._request("GET", f"/api/v1/motor-parameters/{int(index)}/templates{suffix}", timeout=10)
 
+    def motor_target_profile(self, model: str) -> JsonValue:
+        return self._request("GET", f"/api/v1/motor-parameters/local-targets/{model}")
+
+    def save_motor_target_profile(self, model: str, revision: str, values: dict) -> JsonValue:
+        return self._request("PUT", f"/api/v1/motor-parameters/local-targets/{model}",
+                             payload={"revision": revision, "values": values})
+
     def motor_parameter_import(self, manifest_path: str) -> JsonValue:
         return self._request("POST", "/api/v1/motor-parameters/import",
                              payload={"manifest_path": manifest_path}, timeout=30)

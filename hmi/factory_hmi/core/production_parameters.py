@@ -21,6 +21,7 @@ from factory_hmi.motor_parameter_contract import (
 )
 
 SOURCE_KIND = 'bundled-production-script'
+LOCAL_TARGET_SOURCE = 'local-motor-targets'
 _SOURCE_PATH = Path(__file__).resolve().parents[2] / 'motors/scripts/deploy_motorlro_params.py'
 _load_lock = threading.Lock()
 
@@ -64,6 +65,20 @@ def entries_for(model, generation):
     return entries
 
 
+def validate_target_values(defaults, values):
+    if not isinstance(values, dict) or values.keys() != defaults.keys():
+        raise ValueError('参数必须与该型号的现有项目完全一致')
+    for key, raw in values.items():
+        definition = spec(key)
+        low = -32768 if definition['signed'] else 0
+        high = 32767 if definition['signed'] else (0xffffffff if definition['pn'] else 65535)
+        if (not isinstance(raw, list) or len(raw) != len(defaults[key])
+                or any(type(v) is not int or not low <= v <= high for v in raw)):
+            raise ValueError(f'{key} 的数值个数或范围无效，原始整数须在 {low} 到 {high} 之间')
+        if len(raw) == 2 and raw[0] > raw[1]:
+            raise ValueError(f'{key} 下限不能大于上限')
+
+
 def production_record(observation):
     from .motor_maintenance import confirmed_legacy_108, generation_for_target
     if observation.get('status') != 'known' or observation.get('model') not in MODELS:
@@ -84,7 +99,7 @@ def production_record(observation):
     applicability['raw_firmware'] = raw_version or '108'
     identifier = sha([SOURCE_KIND, SOURCE_SHA256, model, generation, applicability])[:32]
     t = dict(schema=SCHEMA_V2 if generation == 109 else SCHEMA_V1,
-             template_id=identifier, version=f'production-{generation}', model=model,
+             template_id=identifier, version=f'production-{generation}.20261207', model=model,
              source_sha256=SOURCE_SHA256, source='bundled:motors/scripts/deploy_motorlro_params.py',
              applicability=[applicability], entries=entries_for(model, generation),
              confirmation=dict(evidence_sha256=SOURCE_SHA256,
@@ -93,11 +108,11 @@ def production_record(observation):
         t['protocol_profile'] = PN_SCRIPT_PROFILE
     t = validate(t, published=True)
     return dict(template=t, sha256=sha(t), published_by=SOURCE_KIND,
-                published_at='2026-11-13T00:00:00+08:00', execution_source=SOURCE_KIND)
+                published_at='2026-12-07T00:00:00+08:00', execution_source=SOURCE_KIND)
 
 
 def is_production_record(record):
-    return record.get('execution_source') == SOURCE_KIND
+    return record.get('execution_source') in (SOURCE_KIND, LOCAL_TARGET_SOURCE)
 
 
 def compare(entry, result):
@@ -164,11 +179,19 @@ class ProductionParameterSession:
     def _target(self, row, item, stop):
         self._stop = stop
         self.check()
-        generation = 109 if row['template_record']['template']['schema'] == SCHEMA_V2 else 108
-        expected = {entry['key']: entry for entry in entries_for(row['model'], generation)}
-        if item['key'] not in expected or item['expected_raw'] != expected[item['key']]['expected_raw']:
-            raise ValueError('所选参数与该电机型号的产线脚本不符')
+        record = row['template_record']
+        template = record['template']
+        generation = 109 if template['schema'] == SCHEMA_V2 else 108
+        expected = {e['key']: e['expected_raw'] for e in entries_for(row['model'], generation)}
+        if record.get('execution_source') == LOCAL_TARGET_SOURCE:
+            if (record['sha256'] != sha(template) or template['model'] != row['model']
+                    or [e['key'] for e in template['entries']] != list(expected)):
+                raise ValueError('本机目标与当前型号或参数清单不符')
+            expected = {e['key']: e['expected_raw'] for e in template['entries']}
+        if item['key'] not in expected or expected[item['key']] != item['expected_raw']:
+            raise ValueError('所选参数与当前电机的目标值不符')
         self.evidence = dict(source_sha256=SOURCE_SHA256, implementation=SOURCE_KIND,
+                             target_sha256=record['sha256'], target_source=record['execution_source'],
                              observed_at=datetime.now(timezone.utc).isoformat())
         return self.script.MotorTarget(row['interface'], row.get('interface_type', 'canfd'),
                                        row['motor_id'], MODELS.index(row['model']))
@@ -190,10 +213,8 @@ class ProductionParameterSession:
         target = self._target(row, item, stop)
         p, key, s = self.script, item['key'], spec(item['key'])
         if s['pn'] is None:
-            low, high = p.expected_values(p.MODEL_PARAMS[target.model], key)
-            p.write_param(target, key, p.value_to_raw(key, low), p.value_to_raw(key, high), False)
-        elif s['pn'] == p.PNE71_PARAMETER_NUMBER:
-            p.write_pn_e71_overvoltage(target, False)
+            raw = item['expected_raw']
+            p.write_param(target, key, 0 if len(raw) == 1 else raw[0], raw[-1], False)
         else:
             p.send_frame(target.iface, target.iface_type, target.motor_id,
                          p.build_pn_write_frame(s['pn'], item['expected_raw'][0]), False)

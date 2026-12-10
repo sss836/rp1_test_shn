@@ -308,6 +308,7 @@ class FaultDiagnosis:
     confidence: float
     rule: str
     affected_motor_ids: tuple[int, ...] = ()
+    bus: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -318,6 +319,7 @@ class FaultDiagnosis:
             "confidence": float(max(0.0, min(1.0, self.confidence))),
             "rule": self.rule,
             "affected_motor_ids": [int(item) for item in self.affected_motor_ids],
+            **({"bus": self.bus} if self.bus else {}),
         }
 
 
@@ -327,6 +329,7 @@ class FaultStatus:
     kind: str = "controller"
     timestamp_s: float = 0.0
     diagnoses: list[FaultDiagnosis] = field(default_factory=list)
+    can_trace_file: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -334,6 +337,7 @@ class FaultStatus:
             "kind": self.kind,
             "timestamp_s": json_number(self.timestamp_s),
             "diagnoses": [item.to_dict() for item in self.diagnoses],
+            **({"can_trace_file": self.can_trace_file} if self.can_trace_file else {}),
         }
 
 

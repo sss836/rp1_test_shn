@@ -8,13 +8,13 @@ import hashlib
 import json
 from pathlib import Path
 
-from factory_hmi.motor_parameter_contract import PN_NUMBERS, SOURCE_SHA256, validate
+from factory_hmi.motor_parameter_contract import LEGACY_PN_NUMBERS, SOURCE_SHA256, validate
 
 CATALOG_SHA256 = 'c9995c1535f101b86c5ecac548ff6a6b69955a5627234110ad0282dbdd273f62'
 DOCUMENTATION_ZIP_SHA256 = 'de0c3701c67528b0fa2da945b9108535c8fc41c280993e46bf2f3a22db96ad68'
 CATALOG_PATH = Path(__file__).resolve().parents[1]/'resources/motor-parameters/pn-robopartydiver-0.6.0.reference.json'
 SCRIPT_REFERENCE_PATH = CATALOG_PATH.with_name('script-compatible-reference-v2.json')
-SCRIPT_REFERENCE_SHA256 = 'a1379a5a97d4dc115f6e6f2b863297df33c15c68d848c9ea35dc413a243d53d2'
+SCRIPT_REFERENCE_SHA256 = '7baf63ed97ad7ddcd8309e2875da1e1d662f48d2b4683ca5e1496e4d3b13f7cf'
 
 
 def script_reference(model):
@@ -38,7 +38,7 @@ def _validated_catalog(raw):
     if (value.get('application'), value.get('version'), value.get('parameter_number_base')) != ('RoboPartyDiver', '0.6.0', 16):
         raise ValueError('Pn参考资料类型或版本无效')
     libraries = value['libraries']
-    keys = {f'{number:04X}' for number in PN_NUMBERS}
+    keys = {f'{number:04X}' for number in LEGACY_PN_NUMBERS}
     if set(libraries) != {'0707', '0808', '0901', 'C001'} or any(set(rows) != keys for rows in libraries.values()):
         raise ValueError('Pn参数集或编号范围与来源不符')
     for key in keys:
@@ -58,7 +58,7 @@ def _raw_integer(value):
 
 
 def reference_for_parameter(key):
-    if key not in {f'pn_{number:04x}' for number in PN_NUMBERS}:
+    if key not in {f'pn_{number:04x}' for number in LEGACY_PN_NUMBERS}:
         return None
     catalog = _catalog()
     number = key[3:].upper()
@@ -107,8 +107,9 @@ def reference_text():
              'USB/串口Membus报文不能直接用于CAN；查看资料不会读取、发布模板或写入设备。',
              '文档默认值不会替换管理员模板或设备实测值；倍率与单位原文分开保留，避免重复缩放。',
              '“重启/立即”是资料中的生效标记，不是掉电保存或已生效的证明。',
+             'Pn0E79、Pn0E7A 的 CAN 目标值见电机参数清单。本串口资料只收录以下九项。',
              '资料包SHA256：' + DOCUMENTATION_ZIP_SHA256, '']
-    for number in PN_NUMBERS:
+    for number in LEGACY_PN_NUMBERS:
         reference = reference_for_parameter(f'pn_{number:04x}')
         lines.append(f"Pn{number:04X} · " + describe_reference(reference))
         lines.append('')
