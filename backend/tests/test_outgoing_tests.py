@@ -166,3 +166,43 @@ def test_recreate_refusals_and_failures(monkeypatch):
         client.cookies.set("rp1_session", "session-token")
         assert client.post(url, headers=headers).json()["error"]["code"] == "mfg_site_only"
     assert seen == []
+
+
+def test_ledger_progress_projection_report_and_resend(monkeypatch):
+    calls = []
+    ledger = {"sn": "RP1SN01", "cycle": {"cycle_id": "RP1SN01#1", "n": 1}, "rows": [], "readiness": None,
+              "submissions": [], "events": [{"summary": {"row": {"actual_result": "原始实测摘要"}}}]}
+
+    def read(path, params=None, *, pdf=False):
+        calls.append((path, params))
+        if pdf:
+            return b"%PDF-1.7\n"
+        return ledger if path.endswith("/RP1SN01") else {"items": []}
+
+    monkeypatch.setattr(outgoing_tests.reader, "read", read)
+    report = uuid4()
+    with TestClient(_approval_app(monkeypatch, "FACTORY_VIEWER")) as client:
+        assert client.get(ROOT + "/ledger-progress").json()["data"] == {"items": []}
+        assert calls[-1] == ("/api/v1/factory/robot-ledgers/progress", {"limit": 100})
+        client.get(ROOT + "/ledger-progress", params={"sn": "RP1SN01"})
+        assert calls[-1][1] == {"limit": 100, "sn": "RP1SN01"}
+        body = client.get(ROOT + "/ledger/RP1SN01").json()["data"]
+        # Desktops need raw events; the screen gets only the projection.
+        assert "events" not in body and body["cycle"]["n"] == 1
+        assert client.get(ROOT + "/ledger/..%2Fadmin").status_code in (404, 422)
+        assert client.get(ROOT + "/ledger/bad sn").json()["error"]["code"] == "mfg_invalid_sn"
+        pdf = client.get(f"{ROOT}/ledger/RP1SN01/reports/{report}.pdf")
+        assert pdf.content.startswith(b"%PDF-") and calls[-1][0].endswith(f"/RP1SN01/reports/{report}.pdf")
+        # Viewers cannot trigger a resend.
+        denied = client.post(f"{ROOT}/ledger/reports/{report}/resend", json={"reason": "群里未收到"},
+                             headers={"X-CSRF-Token": "c", "Idempotency-Key": "k"})
+        assert denied.json()["error"]["code"] == "forbidden"
+    seen = _mfg_api(monkeypatch, lambda request: httpx.Response(200, json={"data": {"queued": True}}))
+    with TestClient(_approval_app(monkeypatch, "FACTORY_REVIEWER")) as client:
+        client.cookies.update({"rp1_session": "session-token", "rp1_csrf": "csrf-token"})
+        response = client.post(f"{ROOT}/ledger/reports/{report}/resend", json={"reason": "群里未收到"},
+                               headers={"X-CSRF-Token": "csrf-token", "Idempotency-Key": "resend-1"})
+        assert response.json()["data"] == {"queued": True}
+    [request] = seen
+    assert str(request.url) == f"http://mfg-api:8000/api/v1/factory/robot-ledgers/reports/{report}/resend"
+    assert request.content and b"reason" in request.content

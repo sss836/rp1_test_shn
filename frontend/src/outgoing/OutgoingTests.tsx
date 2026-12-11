@@ -23,6 +23,21 @@ type Row = {id:number; cells:string[]; source_archive_id?:string};
 type RecordDetail = Result & {filename:string; sha256:string; rows:Row[]; effective_rows?:Row[]; evidence:Evidence[]};
 type Listing<T> = {items:T[];next_cursor:string|null};
 type Overview = {throughput:number; station_submissions?: {submissions:number}[]; fpy?: {completed:number}; online_stations:number; includes_simulated:boolean};
+type LedgerCountsRow = {passed:number; not_applicable:number; pending:number; conflicts:number; warnings:number};
+type LedgerProgressRow = LedgerCountsRow & {cycle_id:string; sn:string; n:number; model?:string|null; event_count:number;
+  last_event_at?:string|null; last_station?:string|null; revision?:number|null; overall?:string|null; report_id?:string|null;
+  report_state?:string|null; submission_state:string; notification?:{state:string; error?:string|null}|null};
+type LedgerRow = {row_key:string; name:string; display:string; original:string; status:string; warning:string};
+type LedgerSubmission = {id:string; revision:number; overall:string; executor_name?:string; station_id?:string|null;
+  submitted_at:string; report_id:string; report_state:string};
+type LedgerDetail = {cycle?:{n:number; state:string}; model?:string|null; event_count?:number; rows?:LedgerRow[]; submissions?:LedgerSubmission[]};
+// Live ledger states from mfg-api /factory/robot-ledgers (submission, report rendering, Feishu card).
+const ledgerLabels: Record<string,string> = {
+  NOT_SUBMITTED:"未最终提交", SUBMITTED:"已最终提交", NEW_RECORDS_AFTER_SUBMISSION:"提交后有新记录，需重新提交",
+  PENDING:"报告生成中", FAILED:"飞书发送失败", WAITING_REPORT:"报告生成中", QUEUED:"飞书排队中", SENDING:"飞书发送中",
+  SENT:"飞书已发送", UNCONFIGURED:"未配置飞书群"
+};
+function ledgerLabel(value?:string|null) {return value ? ledgerLabels[value] ?? value : "—";}
 function label(value?:string) {return value ? labels[value] ?? value : "—";}
 function Badge({value}:{value?:string}) {
   const tone = ["不通过","FAILED"].includes(value ?? "") ? "bad" : ["通过","READY"].includes(value ?? "") ? "good" : ["待复核","中断"].includes(value ?? "") ? "pending" : "";
@@ -93,6 +108,7 @@ function OverviewPage({navigate}:{navigate:Navigate}) {
   return <><PageTitle eyebrow="FACTORY OVERVIEW" title="整机出厂总览" description="按整机 SN 查看检验结果、提交历史与测试报告。"/>
     <Read query={query}>{o=><><div className="out-metrics">{[["已建档整机",o.throughput],["测试提交记录",o.station_submissions?.reduce((n,s)=>n+s.submissions,0) ?? "—"],["已完成全部项目测试",o.fpy?.completed ?? "—"],["在线工位",o.online_stations]].map(([name,v])=><div key={name}><small>{name}</small><strong>{v}</strong></div>)}</div>{o.includes_simulated && <p>量产服务汇总包含模拟记录。</p>}</>}</Read>
     {query.isSuccess && <StationSharing />}
+    {query.isSuccess && <LedgerProgress navigate={navigate}/>}
     {query.isSuccess && <div className="out-overview-body"><Records mode="units" compact navigate={navigate}/><OverviewFocus navigate={navigate}/></div>}<div className="out-shortcuts"><button onClick={()=>navigate("outgoing-catalog")}>出厂检验目录 →</button><button onClick={()=>navigate("factory")}>工厂测试与现场台架 →</button></div></>;
 }
 type SharedStation = {
@@ -108,6 +124,44 @@ function StationSharing() {
         <td>{station.online ? connected.map(robot => [robot.robot_id, robot.run?.name].filter(Boolean).join(" · ")).join("、") || "暂无已连接机器人" : "—"}</td>
         <td>{station.last_seen_at ? formatDate(station.last_seen_at) : "尚未上报"}</td></tr>;
     })}</Table> : <p>等待上位机首次连接。量产账号登录后会自动共享，之后每 5 分钟更新一次。</p>}</Read></section>;
+}
+function LedgerReportLink({sn,id}:{sn:string;id:string}) {
+  return <a className="out-report" href={root+"/ledger/"+encodeURIComponent(sn)+"/reports/"+encodeURIComponent(id)+".pdf"} target="_blank" rel="noreferrer">报告 PDF ↗</a>;
+}
+function LedgerCounts({row}:{row:LedgerCountsRow}) {
+  const total=row.passed+row.not_applicable+row.pending+row.conflicts;
+  return <>{row.passed+row.not_applicable} / {total} 项完成
+    {row.pending>0 && <span> · 待测试 {row.pending} 项</span>}
+    {row.conflicts>0 && <span> · <span className="out-badge bad">{row.conflicts} 项结论冲突须裁决</span></span>}
+    {row.warnings>0 && <span> · {row.warnings} 项多工位结论不同</span>}</>;
+}
+function LedgerSubmissionState({row}:{row:LedgerProgressRow}) {
+  if(!row.revision)return <>{ledgerLabel(row.submission_state)}</>;
+  const rendered=row.report_state==="RENDERED";
+  return <>r{row.revision} · {row.overall} · {ledgerLabel(row.submission_state)}<br/>
+    {rendered ? ledgerLabel(row.notification?.state) : ledgerLabel(row.report_state)}
+    {rendered && row.report_id && <LedgerReportLink sn={row.sn} id={row.report_id}/>}</>;
+}
+function LedgerProgress({navigate}:{navigate:Navigate}) {
+  const query=useRead<{items:LedgerProgressRow[]}>("/ledger-progress", 15_000);
+  return <section><h2>整机测试实时进度</h2>
+    <p>任一上位机同步的记录都汇总到这里；最终提交前是进行中数据，不计入正式统计。</p>
+    <Read query={query}>{({items})=>items.length ? <Table heads={["整机 SN · 轮次","机型","测试进度","最近记录","提交、报告与飞书","操作"]}>{items.map(row=><tr key={row.cycle_id}>
+      <td><strong>{row.sn}</strong> · 第 {row.n} 轮</td><td>{row.model||"—"}</td><td><LedgerCounts row={row}/></td>
+      <td>{row.last_station||"—"}{row.last_event_at ? " · "+formatDate(row.last_event_at) : ""}</td>
+      <td><LedgerSubmissionState row={row}/></td>
+      <td><button onClick={()=>navigate("outgoing-units",row.sn)}>逐项进度</button></td></tr>)}</Table> : <p>暂无进行中的整机测试记录。</p>}</Read></section>;
+}
+function LedgerSection({sn}:{sn:string}) {
+  const query=useRead<LedgerDetail>("/ledger/"+encodeURIComponent(sn), 30_000);
+  return <section><h2>实时测试台账</h2><Read query={query}>{d=>!d.rows?.length ? <p>暂无该整机的实时台账记录。</p> : <>
+    <p>第 {d.cycle?.n ?? 1} 轮 · {d.event_count ?? 0} 条记录{d.model ? " · "+d.model : ""}。“报告显示”是出厂报告中的写法；“实际结论”是原始记录，供内部复测跟进。</p>
+    <Table heads={["项目编号","出厂检验项目","报告显示","实际结论","说明"]}>{d.rows.map(r=><tr key={r.row_key}>
+      <td>{r.row_key}</td><td>{r.name}</td><td>{r.display}</td><td><Badge value={r.original}/></td><td>{r.warning||"—"}</td></tr>)}</Table>
+    {d.submissions?.length ? <Table heads={["报告版本","整体结论","提交人 / 工位","提交时间","报告"]}>{d.submissions.map(s=><tr key={s.id}>
+      <td>r{s.revision}</td><td>{s.overall}</td><td>{s.executor_name||"—"} / {s.station_id||"—"}</td><td>{formatDate(s.submitted_at)}</td>
+      <td>{s.report_state==="RENDERED" ? <LedgerReportLink sn={sn} id={s.report_id}/> : ledgerLabel(s.report_state)}</td></tr>)}</Table>
+      : <p>尚未最终提交，未生成报告。</p>}</>}</Read></section>;
 }
 function OverviewFocus({navigate}:{navigate:Navigate}) {
   const query = useRead<Listing<Unit>>("/units?summary_state=HAS_FAIL");
@@ -152,7 +206,7 @@ function UnitRecord({sn,navigate}:{sn:string;navigate:Navigate}) {
           {tab==="原始 17 列" && (a?<RawRows key={a.id} id={a.id}/>:<p>尚无已提交的原始记录。</p>)}
           {tab==="提交历史" && <ArchiveTable items={u.archives} open={id=>navigate("outgoing-results",id)}/>}
           {tab==="证据文件" && <EvidenceList items={u.evidence}/>}</section></div>;
-    }}</Read></>;
+    }}</Read><LedgerSection sn={sn}/></>;
 }
 function ArchiveRecord({id,navigate}:{id:string;navigate:Navigate}) {
   const query=useRead<RecordDetail>("/archives/"+encodeURIComponent(id));

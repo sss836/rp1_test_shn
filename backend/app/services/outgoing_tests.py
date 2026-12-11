@@ -121,7 +121,7 @@ class ManufacturingReader:
             return json.loads(raw)["data"]
 
 
-def site_write(path, *, csrf_cookie, csrf_header, idempotency_key):
+def site_write(path, *, csrf_cookie, csrf_header, idempotency_key, body=None):
     """POST to mfg-api as the caller's own site session and return its ``data``.
 
     No ``X-RP1-Internal-Identity`` assertion is sent: mfg-api accepts those for reads only.
@@ -138,7 +138,7 @@ def site_write(path, *, csrf_cookie, csrf_header, idempotency_key):
     try:
         with httpx.Client(base_url=MFG_API_ORIGIN, timeout=12, trust_env=False,
                           cookies={"rp1_session": token, "rp1_csrf": csrf_cookie}) as client:
-            response = client.post(path, headers=headers)
+            response = client.post(path, headers=headers, json=body)
     except httpx.HTTPError as exc:
         # The write may have committed before the answer was lost; the same Idempotency-Key
         # replays it instead of acting twice.

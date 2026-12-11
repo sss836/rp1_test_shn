@@ -56,14 +56,15 @@
 
 | 能力 | 状态 | 依据与实际行为 |
 | --- | --- | --- |
-| 量产归档、飞书审核、放行 | 在 `mfg-api`，未核对源码 | `deployment/manufacturing/README.md`“身份和数据”：原量产服务负责测试归档与飞书审核、放行规则；执行者可通过上位机提交完整或部分项目、补充证据、追加修正版本。上位机文档 `monitor:docs/FACTORY_RESULT_SUMMARY.md`“上传与复测”：只上传部分项目时，平台会更新该样品的“最新报告”，其他项目沿用上次结论。 |
-| 现场飞书 | 未启用 | 同一 README：现场尚无正式飞书租户，审批任务保持待处理；补丁中的 `workers/site_projection.py` 只消费 `mfg_outbox` 里 `kind='unit.recompute'` 的整机汇总投影。`scripts/mfg_outbox_report.py` 只读统计 `mfg_outbox` 积压，用于启用飞书前评估一次会补发多少。 |
+| 量产归档、飞书审核、放行 | 在 `mfg-api`，未核对源码 | `deployment/manufacturing/README.md`“身份和数据”：原量产服务负责测试归档与飞书审核、放行规则；执行者可通过上位机提交完整或部分项目、补充证据、追加修正版本。上位机文档 `monitor:docs/FACTORY_RESULT_SUMMARY.md`“上传与复测”：只上传部分项目时，平台会更新该样品的“最新报告”，其他项目沿用上次结论。前端类型印证 mfg-api **已按 SN 合并已提交结果**：`frontend/src/outgoing/OutgoingTests.tsx:13-23` 有 `full`/`partial` 提交模式和按 SN 的 `UnitDetail`，`:124-125` 的“完整快照（含沿用行）”`effective_rows` 每行带 `source_archive_id`。合并与冲突规则的源码未核对。 |
+| 现场飞书 | 未启用 | 同一 README：现场尚无正式飞书租户，审批任务保持待处理；补丁中的 `workers/site_projection.py` 只消费 `mfg_outbox` 里 `kind='unit.recompute'` 的整机汇总投影。`scripts/mfg_outbox_report.py` 只读统计 `mfg_outbox` 积压，用于启用飞书前评估一次会补发多少。`deployment/compose.site-manufacturing.yml:12-15` `MFG_APPROVAL_CHANNEL` 默认 `off`（归档一直待审）；可选 `feishu_approval` + `feishu-connector`（profile `feishu-events`，模块 `app.services.feishu.connector`，`:138-146`）；另有可选 `bitable-sync`（profile `bitable`，镜像标签含 `bitable-pdf`，命令 `app.workers.bitable_reviews publish-only`，`:121-137`），从命名看是把审核结果和 PDF 发布到飞书多维表格，代码未核对。 |
 | 平台读取量产数据 | 已实现（代理） | `backend/app/services/outgoing_tests.py:26` `MFG_API_ORIGIN=http://mfg-api:8000`；`backend/app/api/routes/outgoing_tests.py:67-162` 提供 `/outgoing/stations`、`overview`、`units`、`unit`、`archives`、`archives/{id}/latest-report.pdf`、`approval-tasks`、`approval-tasks/{id}/recreate`（`:138`：任务失败或取消后重建飞书审批实例，结论仍由飞书决定）、`evidence/*`。8443 工厂端页面 `frontend/src/outgoing/OutgoingTests.tsx:140` 有“查看最新 PDF 报告”。 |
 | 本仓库里的飞书 | 仅账号绑定与审批身份 | `database/sql/072_feishu_user_binding.sql:4-8` 给 `iam.app_user` 加唯一的 `feishu_user_id`（飞书 user_id，不接受 `ou_`/`on_` 开头的 open_id/union_id）；`backend/app/api/routes/internal.py:48 POST /internal/feishu-identities` 供 `mfg-api` 按飞书 user_id 反查平台账号、角色与审核权限。**没有**按平台账号查飞书 user_id 的接口，也没有发布报告或消息的代码。 |
-| 本仓库工厂结果表 | 已实现，研发/桥接阶段通道 | `database/sql/060_factory_robot_result_archives.sql`、`backend/app/api/routes/factory_robots.py`、`backend/app/repositories/factory_robots.py`。**数据按上位机编号 `source_id` 隔离**：`factory_robot_presence` 主键 `(source_id, robot_id)`、唯一 `(source_id, serial_number)`（`060:8-17`）；逐行版本按 `(source_id, record_id, version)` 递增（`060:58`、`:254-259`）；机器人卡片按 `(source_id, robot_id, serial_number)` 聚合，只取已批准项目（`repositories/factory_robots.py:40-82`）。`robot_result_archive.revision` 是审批状态号（1 待审 → 2 已审，`060:37`、`:128`），不是测试版本。 |
+| 本仓库工厂结果表 | 已实现，研发/桥接阶段通道 | `database/sql/060_factory_robot_result_archives.sql`、`backend/app/api/routes/factory_robots.py`、`backend/app/repositories/factory_robots.py`。**数据按上位机编号 `source_id` 隔离**：`factory_robot_presence` 主键 `(source_id, robot_id)`、唯一 `(source_id, serial_number)`（`060:8-17`）；逐行版本按 `(source_id, record_id, version)` 递增（`060:58`、`:254-259`）；机器人卡片按 `(source_id, robot_id, serial_number)` 聚合，只取已批准项目（`repositories/factory_robots.py:40-82`）。`robot_result_archive.revision` 是审批状态号（1 待审 → 2 已审，`060:37`、`:128`），不是测试版本。目录只收 SYS-001～SYS-012（`backend/app/services/factory_robot_results.py:21-27`），28 轴的 SYS-013 会被拒（前端 `outgoing/catalog.json:272` 已有该项）。`backend/app/core/auth.py:90-103 enforce_workspace` 使 FACTORY_VIEWER 只能发 GET、研发角色不能访问 `/api/v1/factory/*`；按代码推断，此通道的写入口实际只有 SYSTEM_ADMIN 能用（未运行验证）。 |
 | 工位在线快照 | 已实现 | `database/sql/065_whole_machine_research_presence.sql:4` `integration.whole_machine_presence`（主键 `(user_id, installation_id)`，`robots` jsonb ≤32 台）；`backend/app/api/routes/whole_machine_presence.py:24 PUT /presence/{installation_id}`。量产端 300 秒发一次，660 秒无快照判离线（README“在线共享”）。只有在线、身份、当前记录名，没有逐项进度。 |
+| 大屏/总览 | 已实现，只显示已提交数据 | `OutgoingTests.tsx` 出厂总览、工位共享、整机台账每 30 秒读代理接口；`TestProgress`（`:31-37`）显示“通过数 / 除不适用外的项目数”，另列不通过、待复核、中断数（未测试计入分母，不适用不计入，与第 4.9 节一致）。整机详情显示全部已提交记录，含待审和驳回；未提交的进行中结果不显示，进行中只有快照里的记录名。`frontend/src/pages/WholeMachineHome.tsx` 每 5 秒读本仓库通道（只含已批准项目，按工位+机器人分卡）；按 nginx 分流，现场量产快照不会进入这里。 |
 
-结论：平台侧现有的工厂结果模型按“工位 + 机器人”分开记账，同一 SN 换工位就是另一张卡片、另一条版本链；`mfg-api` 侧的“最新报告”随任何一次（包括部分项目）上传刷新。两者都不满足“任何上位机共享同一份 SN 记录”和“只在明确全部完成后出报告”，见 G9、G5。
+结论：本仓库自带的工厂通道按“工位 + 机器人”分开记账，同一 SN 换工位就是另一张卡片、另一条版本链。`mfg-api` 已能按 SN 合并**已提交**的结果，但：进行中的机器人/上位机记录不经过它；任何一次部分上传都会刷新“最新报告”；没有“明确全部完成”的最终提交；飞书只有审批（默认关闭）和多维表格发布（可选）。因此服务端改造应在 `mfg-api` 现有的 SN 级合并之上扩展，而不是另起一套，见 G5、G7、G9。
 
 ## 3. 现状与需求的差距
 
@@ -75,9 +76,9 @@
 | G4 | 机器人端格式由连接中的上位机版本解释 | 升级档案格式会让旧版本上位机读不了；车间多版本并存期必须有兼容方案 |
 | G5 | 没有“全部测试完成”的最终提交；部分项目可多次上传，平台每次更新最新报告 | 不满足“明确全部测完并上传才生成报告并发飞书” |
 | G6 | 报告写“不通过”；提交前对非最终结论硬拦截 | 不满足“提醒后仍可生成、报告写待测试、不适用按通过计” |
-| G7 | 无报告飞书发布 | 需新增，且要幂等、可重试、可观测 |
+| G7 | 没有“最终提交后发布报告”的飞书消息；现有飞书能力只有审批（默认关闭）和多维表格发布（可选，未核对） | 需新增或复用现有飞书客户端，且要幂等、可重试、可观测 |
 | G8 | 大屏只有在线状态 | 无逐项进度、无“待复测/已提交/报告已发”状态 |
-| G9 | 平台工厂结果按 `source_id`（上位机编号）隔离记账 | 同一 SN 被第二台上位机测试时，平台出现另一张卡片和另一条版本链，无法得到一份 SN 级的完整记录 |
+| G9 | 本仓库通道按 `source_id`（上位机编号）隔离记账；`mfg-api` 只合并已提交结果 | 进行中的多工位记录无处汇合；本仓库总控页对同一 SN 出现多张卡片 |
 | G10 | 飞书账号绑定只能“飞书 → 平台账号”反查 | 给执行者发私信需要“平台账号 → 飞书 user_id”，需新增受限的查询方式 |
 
 ## 4. 目标设计
@@ -441,9 +442,9 @@ def _factory_ledger(home, root, request):
 | `app/services/factory_ledger.py` | 新增 | 与上位机同一份纯逻辑（第 5 节），两仓库各放一份并用同一组契约测试数据比对 |
 | `app/api/routes/factory.py`（或新路由文件） | 修改 | 第 7.1 节接口：事件批量写入/读取、硬件查 SN、开启新轮次、最终提交、报告与通知状态 |
 | `app/workers/mfg_worker.py`、`app/workers/site_projection.py` | 修改 | `mfg_outbox` 新增 `ledger.progress`（更新进度投影）、`report.render`、`feishu.report`、`feishu.reminder`；`site_projection` 在飞书未配置时也要处理 `ledger.progress` 与 `report.render`，飞书类事件保留待发 |
-| `app/services/feishu_messages.py` | 新增 | 自建应用 tenant token；`POST /open-apis/im/v1/messages`，群消息 `receive_id_type=chat_id`，私信 `receive_id_type=user_id`；请求体 `uuid` 取 `notification_id` |
+| `app/services/feishu/` 内新增消息发送（该包已有 `connector`） | 新增 | 复用现有飞书应用配置；`POST /open-apis/im/v1/messages`，群消息 `receive_id_type=chat_id`，私信 `receive_id_type=user_id`；请求体 `uuid` 取 `notification_id` |
 | 报告渲染 | 新增 | 由最终提交冻结的快照渲染 HTML/PDF，使用第 4.9 节映射；文件写入仓库外持久目录并记录 SHA256 |
-| 现有部分上传与“最新报告” | 修改 | 部分/完整上传继续作为归档和审批入口；“最新报告”改为“最近一次已发布的最终提交报告”，部分上传不再刷新对外报告 |
+| 现有部分上传与“最新报告” | 修改 | 在现有按 SN 合并（`effective_rows`/`source_archive_id`）的基础上扩展；部分/完整上传继续作为归档和审批入口；“最新报告”改为“最近一次已发布的最终提交报告”，部分上传不再刷新对外报告 |
 
 **B. 本仓库 `rp1_test_shn`**
 
@@ -460,7 +461,7 @@ def _factory_ledger(home, root, request):
 
 ### 7.1 接口（mfg-api，经 8443 同域转发）
 
-角色列中“执行者”“管理员”“审核员”分别对应现场的量产测试执行者、量产测试管理员/系统管理员、具备审核权限的账号，最终以 mfg-api 现有角色规则为准。
+角色列中“执行者”指 FACTORY_VIEWER（量产测试执行者，映射 MFG_OPERATOR），“管理员”“审核员”指 FACTORY_REVIEWER（量产测试管理员）与 SYSTEM_ADMIN（均映射 MFG_ADMIN，`backend/app/api/routes/auth.py:31`）；最终以 mfg-api 现有角色规则为准。
 
 | 方法与路径 | 角色 | 请求要点 | 返回/错误 |
 | --- | --- | --- | --- |
@@ -621,7 +622,24 @@ def final_submit(conn, sn, cycle_id, body, actor, key):
 
 1. 需要 `rp1-system-test-factory` 源码访问，核对现有部分上传、`unit` 投影、“最新报告”与飞书审批的实际实现，再定 A 部分文件与迁移编号。
 2. 机器人镜像是否有重刷时保留的数据分区；主控可稳定读取的硬件序号来源。
-3. 飞书：现场尚无正式租户；需要自建应用（发消息权限）、目标群 chat_id，以及执行者私信是否同时抄送质检/班组长。执行者须在平台“用户管理”绑定飞书 user_id 才能收到私信。
+3. 飞书：现场尚无正式租户；报告发到群消息、现有多维表格（`bitable-sync`）还是两者都发；需要自建应用（发消息权限）、目标群 chat_id，以及执行者私信是否同时抄送质检/班组长。执行者须在平台“用户管理”绑定飞书 user_id 才能收到私信。
 4. 报告发布时点：按需求在最终提交时发布（默认），还是审批通过后发布。
 5. “适用项登记为不适用”的允许范围：沿用现有规则（仅机型不适用与无跑步策略的跑步子项），还是需要扩展并由谁审批。
 6. 返修复测开启新轮次的权限（执行员自开，或需管理员）。
+
+## 12. 实施状态（2026-12-10）
+
+均未提交、未推送，也未部署到现场 Docker。三个仓库各自在独立工作区修改：
+
+| 范围 | 位置 | 状态 |
+|---|---|---|
+| 量产后端：台账表 0014、事件接口、最终提交、PDF、飞书卡片、补发 | `rp1-system-test-factory-ledger`（分支 `claude/robot-ledger`），说明见 `docs/delivery/robot-ledger.md` | 已实现，隔离 PG 与假飞书测试通过 |
+| 大屏：整机测试实时进度、整机页台账、报告下载、补发代理、nginx 路由 | 本仓库 `frontend/src/outgoing/OutgoingTests.tsx`、`backend/app/api/routes/outgoing_tests.py`、`frontend/nginx.conf` | 已实现，单元测试通过 |
+| 机器人档案 schema 2（不随采集端卸载或更新丢失、CAS、同时写旧版视图） | `rp1-monitor-app-ledger` `collector_runtime.py`、`station.py` | 已实现，使用临时目录测试 |
+| 上位机三方同步、重装后从平台恢复、“全部测试完成并上传”及提醒弹窗 | `rp1-monitor-app-ledger` `ledger_sync.py`、`desktop_ledger.py`、`platform_workspace.py` | 已实现，使用假机器人和假平台测试 |
+| 真实机器人硬件指纹来源、真实飞书、现场部署和迁移 | — | 未验证或未执行 |
+| 提醒执行者 | 量产后端 `robot_ledger.render_report`、`feishu/messages.render_card` | 已实现：提交前上位机弹窗确认；提交后 LINE 群复测卡片 @执行者（飞书身份登录时），隔离测试通过。一对一私聊未做；真实飞书送达未验证 |
+
+## 2026-12-11 对外报告调整
+
+上文初版把所有未完成项显示为“待测试”。现行台账实现从新提交起区分“未测试”（本轮无有效记录）、“需复测”（不通过或中断）和“待复核”（已有记录待人工核实）。冲突必须先裁决才能最终提交。PDF 列出各类数量，旧 PDF 和原始记录保持不变。台账按钮仅同步所选 SN 的当前轮次，其他机器人的本地待传记录留在原处。

@@ -1,9 +1,11 @@
 from pathlib import PureWindowsPath
+import re
 from typing import Annotated, Literal
 from urllib.parse import quote
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
+from pydantic import BaseModel, Field
 
 from fastapi.responses import StreamingResponse
 from starlette.concurrency import run_in_threadpool
@@ -167,3 +169,60 @@ def evidence_file(name: str, upstream=Depends(evidence_file_stream)):
         "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
         "Content-Disposition": f"attachment; filename*=UTF-8''{filename}",
     })
+
+
+# Robot test ledger (mfg-api ``/factory/robot-ledgers``): live per-SN progress shared by all
+# desktops, final submissions, reports and their Feishu state. Live progress is unsubmitted
+# data and never counts in formal statistics.
+LEDGER_SN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.\-]{0,63}$")
+LEDGER_FIELDS = ("sn", "cycle", "model", "event_count", "basis_digest", "rows", "readiness", "submissions",
+                 "overall_if_submitted")
+
+
+def ledger_sn(sn: str) -> str:
+    if not LEDGER_SN.fullmatch(sn):
+        raise ApiError(422, "mfg_invalid_sn", "SN 格式无效。")
+    return sn
+
+
+@router.get("/outgoing/ledger-progress")
+def ledger_progress(sn: Annotated[str | None, Query(max_length=64)] = None):
+    params = {"limit": 100} | ({"sn": ledger_sn(sn)} if sn else {})
+    return DataEnvelope(data=reader.read("/api/v1/factory/robot-ledgers/progress", params))
+
+
+@router.get("/outgoing/ledger/{sn}")
+def ledger(sn: str):
+    data = reader.read("/api/v1/factory/robot-ledgers/" + ledger_sn(sn))
+    if not isinstance(data, dict):
+        raise ApiError(502, "mfg_invalid_response", "量产服务返回的测试台账格式异常。")
+    # Raw events carry measured summaries for desktops; the screen needs only the projection.
+    return DataEnvelope(data={key: data.get(key) for key in LEDGER_FIELDS})
+
+
+@router.get("/outgoing/ledger/{sn}/reports/{report_id}.pdf")
+def ledger_report(sn: str, report_id: UUID):
+    content = reader.read(f"/api/v1/factory/robot-ledgers/{ledger_sn(sn)}/reports/{report_id}.pdf", pdf=True)
+    return Response(content, media_type="application/pdf", headers={
+        "Cache-Control": "private, no-store",
+        "Content-Disposition": f'inline; filename="RP1-{sn}-{report_id}.pdf"',
+        "X-Content-Type-Options": "nosniff",
+    })
+
+
+class LedgerResend(BaseModel):
+    reason: str = Field(min_length=2, max_length=500)
+
+
+@router.post("/outgoing/ledger/reports/{report_id}/resend", dependencies=approval_admin)
+def ledger_resend(report_id: UUID, body: LedgerResend, request: Request,
+                  idempotency_key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=200)]):
+    """A new Feishu message (new uuid) for a report whose earlier message failed; mfg-api decides."""
+    settings = get_settings()
+    return DataEnvelope(data=site_write(
+        f"/api/v1/factory/robot-ledgers/reports/{report_id}/resend",
+        csrf_cookie=request.cookies.get(settings.auth_csrf_cookie_name, ""),
+        csrf_header=request.headers.get("X-CSRF-Token", ""),
+        idempotency_key=idempotency_key,
+        body=body.model_dump(),
+    ))
