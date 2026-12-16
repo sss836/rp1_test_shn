@@ -506,6 +506,8 @@ class PlaybackController:
                     "filename": record_path.name if record_path is not None else None,
                     "row_count": int(recorder.row_count) if recorder is not None else 0,
                     "durability": recorder.durability_status() if recorder is not None else None,
+                    "observation_quality": (recorder.observations.snapshot()
+                                            if getattr(recorder, "observations", None) else None),
                     "rate_hz": (
                         self.record_rate_hz if self.enable_recording else None
                     ),

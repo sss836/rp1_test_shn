@@ -62,11 +62,11 @@ def card(layout_type=QHBoxLayout):
 def build_pose_layout(panel):
     panel.setObjectName("poseValidation")
     panel.setStyleSheet("""
-        QWidget#poseValidation { background: #f4f7fb; color: #17324b; }
+        QWidget#poseValidation { background: transparent; color: #17324b; }
         #poseValidation QLabel { background: transparent; border: none; }
         #poseValidation QFrame#poseCard { background: white; border: 1px solid #d9e2ef; border-radius: 10px; }
         #poseValidation QLabel#poseEyebrow { color: #687c95; font-size: 11px; font-weight: 600; }
-        #poseValidation QLabel#poseTitle { font-size: 28px; font-weight: 700; color: #152e47; }
+        #poseValidation QLabel#poseTitle { font-size: 23px; font-weight: 700; color: #152e47; }
         #poseValidation QLabel#poseMuted { color: #63768c; font-size: 12px; }
         #poseValidation QLabel#poseValue { color: #15324e; font-size: 17px; font-weight: 600; }
         #poseValidation QLabel#poseSection { font-size: 16px; font-weight: 600; }
@@ -74,24 +74,22 @@ def build_pose_layout(panel):
         #poseValidation QLabel#poseFault { background: #fff1ef; color: #ac302a; border: 1px solid #f1c9c5; border-radius: 7px; padding: 10px 12px; }
         #poseValidation QLabel#poseStep { border-radius: 8px; padding: 10px 8px; font-size: 13px; }
         #poseValidation QPushButton { min-height: 36px; padding: 0 16px; border: 1px solid #bdcde1; border-radius: 7px; background: white; color: #1d4268; font-weight: 600; }
-        #poseValidation QPushButton#poseStart { background: #2169db; color: white; border-color: #2169db; }
+        #poseValidation QPushButton#poseStart { background: #315ee6; color: white; border-color: #315ee6; }
         #poseValidation QPushButton#poseAbort { border-color: #dc7777; color: #bd3535; }
         #poseValidation QPushButton:disabled, #poseValidation QPushButton#poseStart:disabled, #poseValidation QPushButton#poseAbort:disabled { background: #edf1f6; color: #8b9bad; border-color: #dbe3ed; }
         #poseValidation QProgressBar { border: none; background: #dfe7f2; border-radius: 4px; min-height: 8px; max-height: 8px; }
-        #poseValidation QProgressBar::chunk { background: #2877e8; border-radius: 4px; }
+        #poseValidation QProgressBar::chunk { background: #315ee6; border-radius: 4px; }
         #poseValidation QTableWidget { background: white; alternate-background-color: #f7f9fd; border: none; gridline-color: #e4eaf2; selection-background-color: #e9f2ff; selection-color: #193c61; }
         #poseValidation QHeaderView::section { background: #edf2f8; color: #294560; border: none; border-bottom: 1px solid #dfe6ef; padding: 10px 6px; font-weight: 600; }
     """)
     layout = QVBoxLayout(panel)
-    layout.setContentsMargins(18, 14, 18, 16)
-    layout.setSpacing(13)
-    layout.addWidget(label("MOTION VALIDATION", "poseEyebrow"))
+    layout.setContentsMargins(6, 4, 6, 4)
+    layout.setSpacing(10)
     heading = QHBoxLayout()
     heading.addWidget(label("姿态验证", "poseTitle"))
-    heading.addStretch()
     heading.addWidget(label("本机检查 · 实测反馈", "poseBadge"))
+    heading.addStretch()
     layout.addLayout(heading)
-    layout.addWidget(label("自动回零  ·  按顺序搜索  ·  实测记录限位", "poseMuted"))
     panel.motion_rates = label("", "poseMuted")
     panel.motion_rates.hide()
     layout.addWidget(panel.motion_rates)
@@ -107,15 +105,14 @@ def build_pose_layout(panel):
     tip.setWordWrap(True); row.addWidget(tip, 3)
     layout.addWidget(identity)
 
-    actions, row = card()
     for attr, title, name, action in (("start", "开始姿态验证", "poseStart", panel._start),
                                     ("abort", "中止并失能", "poseAbort", panel._abort),
                                     ("export", "导出报告", "poseExport", panel._export)):
         button = QPushButton(title); button.setObjectName(name); button.clicked.connect(action)
-        setattr(panel, attr, button); row.addWidget(button)
-    row.addStretch()
-    panel.progress_text = label("等待开始", "poseValue"); row.addWidget(panel.progress_text)
-    layout.addWidget(actions)
+        setattr(panel, attr, button); heading.addWidget(button)
+    panel.progress_text = label("等待开始", "poseBadge")
+    panel.progress_text.setWordWrap(True)
+    panel.progress_text.hide()
     panel.fault_banner = label("", "poseFault")
     panel.fault_banner.setWordWrap(True)
     panel.fault_banner.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -130,25 +127,32 @@ def build_pose_layout(panel):
     panel.progress.setTextVisible(False); layout.addWidget(panel.progress)
 
     summaries = QHBoxLayout()
+    summaries.setSpacing(12)
+    layout.addLayout(summaries, 1)
     current, col = card(QVBoxLayout)
     col.setSpacing(8)
     col.addWidget(label("当前检查", "poseSection"))
+    col.addWidget(panel.progress_text)
     panel.current_value = label("等待开始", "poseValue")
     panel.measurement = label("实测角度 —    ·    力矩 —", "poseMuted")
+    panel.current_value.setWordWrap(True)
+    panel.measurement.setWordWrap(True)
     col.addWidget(panel.current_value); col.addWidget(panel.measurement)
     panel.contact_detail = label("", "poseMuted")
     panel.contact_detail.setWordWrap(True)
     col.addWidget(panel.contact_detail)
-    col.addWidget(label("角度持续停滞且力矩上升，记录实测止挡角。", "poseMuted"))
-    summaries.addWidget(current, 3)
-    summary, col = card(QVBoxLayout)
-    col.setSpacing(8)
+    rule = label("角度持续停滞且力矩上升，记录实测止挡角。", "poseMuted")
+    rule.setWordWrap(True)
+    col.addWidget(rule)
+    col.addStretch()
     col.addWidget(label("检查结果", "poseSection"))
     panel.counts = label("0 已记录    0 异常    0 待检查", "poseValue")
+    panel.counts.setWordWrap(True)
     col.addWidget(panel.counts)
-    col.addWidget(label("量产参考角用于比较，不替代实测结果。", "poseMuted"))
-    summaries.addWidget(summary, 2)
-    layout.addLayout(summaries)
+    disclaimer = label("量产参考角用于比较，不替代实测结果。", "poseMuted")
+    disclaimer.setWordWrap(True)
+    col.addWidget(disclaimer)
+    summaries.addWidget(current, 3)
 
     results_card, col = card(QVBoxLayout)
     title = QHBoxLayout(); title.addWidget(label("限位检查记录", "poseSection")); title.addStretch()
@@ -161,8 +165,9 @@ def build_pose_layout(panel):
     panel.results.verticalHeader().hide(); panel.results.verticalHeader().setDefaultSectionSize(37)
     panel.results.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
     panel.results.horizontalHeader().setFixedHeight(40)
-    panel.results.setMinimumHeight(265)
-    col.addWidget(panel.results, 1); layout.addWidget(results_card, 1)
+    panel.results.setMinimumHeight(238)
+    panel.results.setShowGrid(False)
+    col.addWidget(panel.results, 1); summaries.addWidget(results_card, 7)
     panel.state = label("", "poseMuted"); panel.state.setWordWrap(True); layout.addWidget(panel.state)
     panel.record_path = label("结果自动保存在本机。尚未检查的项目不显示实测值。", "poseMuted")
     panel.record_path.setWordWrap(True); panel.record_path.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
@@ -315,6 +320,7 @@ def render_pose_status(panel, s, *, online, pending, serial):
         panel.progress_text.setText("检查已记录 · 电机失能未全部确认")
         if completion.get("normal_completed"):
             panel.current_value.setText("肘部缓降完成 · 失能待确认")
+    panel.progress_text.setVisible(panel.progress_text.text() != panel.current_value.text())
     limited = sum(row.get("outcome") == "fixture_limited" for row in results)
     errors = sum(row.get("outcome") != "within_reference" for row in results) - limited
     panel.counts.setText(f"{done} 已记录    {errors} 异常    {max(0,total-done-(1 if active and current else 0))} 待检查")
@@ -367,5 +373,5 @@ def render_pose_status(panel, s, *, online, pending, serial):
             item.setBackground(QColor("#eaf7f0" if result.get("outcome") == "within_reference" else
                                       "#fff3df" if result else "#e9f2ff" if is_current and active else "#f7f9fd")
                                if column == 5 else QColor("#ffffff" if index % 2 == 0 else "#f7f9fd"))
-            item.setToolTip(ref["joint"] if column == 0 else result_tip if column == 5 else
+            item.setToolTip(ref["joint"] if column == 0 else "\n".join(filter(None, (outcome, result_tip))) if column == 5 else
                             "Iq × 实测 Kt 换算的估算力矩" if column == 4 and result.get("torque_is_estimated") else "")

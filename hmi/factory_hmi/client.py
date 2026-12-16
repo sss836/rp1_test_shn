@@ -353,6 +353,22 @@ class GatewayClient:
             payload,
         )
 
+    def chain_configure(self, binding, backend, motor_type, simulated_ids=None):
+        return self.post("/api/v1/configure", {
+            "config_path": "motor_chain", "limb": "motor_chain", "backend": backend,
+            "bus_bindings": [binding],
+            "chain": {"motor_type": motor_type, "simulated_ids": simulated_ids},
+        })
+
+    def rp_zero(self, **data):
+        return self._request("POST", "/api/v1/zero/rp", data, timeout=max(20.0, self.timeout))
+
+    def chain_action(self, action, revision, **data):
+        timeout = max(self.timeout, 20.0) if action in {"select", "zero", "discover"} else self.timeout
+        return self._request("POST", "/api/v1/motor-chain", {
+            "action": action, "revision": revision, **data,
+        }, timeout=timeout)
+
     def clear_configuration(self) -> JsonValue:
         return self.post("/api/v1/configuration/clear")
 
@@ -684,13 +700,13 @@ class GatewayClient:
         *,
         station_id: str | None = None,
     ) -> JsonValue:
-        return self.post(
+        return self._request("POST",
             "/api/v1/platform/login",
             {
                 "username": username,
                 "password": password,
                 "station_id": station_id,
-            },
+            }, timeout=max(60.0, self.timeout),
         )
 
     def diagnostic(self, action: str, payload: Mapping[str, Any] | None = None) -> JsonValue:
@@ -832,6 +848,7 @@ class GatewayClient:
         verified_status: str = "",
         operator_summary: str = "",
         review: Mapping[str, Any] | None = None,
+        confirmation: Mapping[str, str] | None = None,
     ) -> JsonValue:
         payload = {
             "test_id": test_id,
@@ -849,10 +866,14 @@ class GatewayClient:
             payload["verified_status"] = str(review.get("verified_status") or verified_status)
             for name in ("tester", "bench", "outcome", "notes", "analysis", "station_id", "discrepancy_reason", "test_name", "actual_object"):
                 payload[name] = str(review.get(name) or "")
-        return self.post("/api/v1/executions/submit", payload)
+        if confirmation:
+            payload.update({field: confirmation.get(field, "") for field in
+                ("expected_operator", "expected_session", "expected_bench", "record_version")})
+        return self._request("POST", "/api/v1/executions/submit", payload, timeout=max(130.0, self.timeout))
 
     def import_execution_history(self, paths: list[str], metadata: Mapping[str, str]) -> JsonValue:
-        return self.post("/api/v1/executions/import-history", {"paths": paths, **dict(metadata)})
+        return self._request("POST", "/api/v1/executions/import-history",
+            {"paths": paths, **dict(metadata)}, timeout=max(130.0, self.timeout))
 
     def execution_history(self, *, limit: int = 100, offset: int = 0,
                           start_at: str = "", end_at: str = "", sn: str = "", data_domain: str = "", bench: str = "") -> JsonValue:
@@ -903,7 +924,7 @@ class GatewayClient:
         return self.get("/api/v1/platform/samples")
 
     def platform_options(self) -> JsonValue:
-        return self.get("/api/v1/platform/options")
+        return self._request("GET", "/api/v1/platform/options", timeout=max(65.0, self.timeout))
 
     def rebuild_execution(self, test_id: str, reason: str) -> JsonValue:
         return self.post("/api/v1/executions/rebuild", {"test_id": test_id, "reason": reason})
@@ -999,11 +1020,14 @@ class GatewayClient:
     def zero_prepare(self, motor_index: int) -> JsonValue:
         return self.post("/api/v1/zero/prepare", {"motor_index": motor_index})
 
-    def zero_motor(self, motor_index: int) -> JsonValue:
-        return self.post("/api/v1/zero/motor", {"motor_index": motor_index})
+    def zero_motor(self, motor_index: int, *, assembly=None) -> JsonValue:
+        payload = {"motor_index": motor_index}
+        if assembly is not None:
+            payload["assembly"] = assembly
+        return self.post("/api/v1/zero/motor", payload)
 
-    def zero_all_motors(self) -> JsonValue:
-        return self.post("/api/v1/zero/all")
+    def zero_all_motors(self, *, assembly=None) -> JsonValue:
+        return self.post("/api/v1/zero/all", assembly)
 
     def zero_read(self) -> JsonValue:
         return self.post("/api/v1/zero/read")

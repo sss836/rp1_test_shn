@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import hashlib
 import copy
 import http.cookiejar
@@ -24,6 +25,7 @@ import yaml
 from factory_hmi.client import is_loopback_gateway
 from factory_hmi.core.identity import build_execution_code
 from .outbox import Outbox, OutboxItem
+from .delivery import ReceiptError, YieldTransfer, review_text, segment_offsets
 from .uploader import PlatformError, read_secret
 
 
@@ -60,6 +62,24 @@ _LOGIN_HTTP_FAILURES = {
     407: ("platform_proxy_rejected", "代理拒绝转发平台登录请求，请核对工位代理配置。"),
     429: ("platform_login_rate_limited", "平台限制登录频率，请稍后重试。"),
 }
+
+
+def _archive_summary(summary: Mapping[str, Any], context: Mapping[str, Any]) -> str:
+    """Keep the archive facts field bounded, without changing the v1 schema."""
+    from factory_hmi.desktop.operator_review import analysis_text
+
+    text = analysis_text(summary)
+    channels = context.get("rp_measurements")
+    if not channels:
+        return text[:500]
+
+    def peak(key: str, unit: str) -> str:
+        maximum = max((motor[key] for motor in channels.values() if motor.get(key) is not None), default=None)
+        return "未记录" if maximum is None else f"{maximum:.3f} {unit}"
+
+    rp = (f"RP {len(channels)} 轴，电流绝对峰值 {peak('motor_current_peak_abs_a', 'A')}，"
+          f"MOS 最高温度 {peak('mos_temperature_peak_c', '°C')}，未上报力矩。")
+    return (rp + text)[:500]
 
 
 def _connection_diagnostics(url: str) -> dict[str, str]:
@@ -658,13 +678,30 @@ class ReliabilityUploaderWorker:
         self.station_id = "reliability-v1"
         self._identity = ""
         self._submission_lock = threading.RLock()
+        self._cycle_lock = threading.Lock()
+        self._switching = threading.Event()
+        self._session_generation = 0
+        self._station_cache = None
+        self._last_poll = 0.0
+        self._poll_error = ""
+        self._queue_status = {}
+        self._active_transfer = {}
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
 
     def authenticate(self, username: str, password: str) -> dict[str, Any]:
-        with self._submission_lock:
-            return self._authenticate(username, password)
+        self._switching.set()
+        try:
+            with self._submission_lock:
+                self._session_generation += 1
+                self._station_cache = None
+                grant = self._authenticate(username, password)
+                if isinstance(self.outbox, Outbox):
+                    self.outbox.resume_authenticated(self._identity)
+                return grant
+        finally:
+            self._switching.clear()
 
     def context_profiles(self) -> list[dict[str, Any]]:
         with self._submission_lock:
@@ -675,12 +712,16 @@ class ReliabilityUploaderWorker:
             )
             options = self.client._call("GET", "/api/v1/setup/options", service_auth=False)
             contexts: dict[str, list[Any]] = {}
+            unique_campaigns = []
             for campaign in campaigns:
-                if not isinstance(campaign, Mapping):
+                if not isinstance(campaign, Mapping) or campaign.get("status") not in {"PLANNED", "ACTIVE"}:
                     continue
+                if self._switching.is_set():
+                    return []
                 campaign_id = str(campaign.get("id") or "")
-                if not campaign_id:
+                if not campaign_id or campaign_id in contexts:
                     continue
+                unique_campaigns.append(campaign)
                 contexts[campaign_id] = self.client._call(
                     "GET",
                     f"/api/v1/setup/campaigns/{campaign_id}/contexts",
@@ -688,7 +729,8 @@ class ReliabilityUploaderWorker:
                     expect="list",
                 )
             stations = options.get("stations") if isinstance(options.get("stations"), list) else []
-            return profiles_from_setup(campaigns, contexts, stations)
+            self._station_cache = (self._identity, time.monotonic(), stations)
+            return profiles_from_setup(unique_campaigns, contexts, stations)
 
     def case_options(self) -> list[dict[str, Any]]:
         """Published cases are independent of sample/campaign coverage."""
@@ -707,12 +749,16 @@ class ReliabilityUploaderWorker:
         with self._submission_lock:
             if not self._identity:
                 return []
-            options = self.client._call("GET", "/api/v1/setup/options", service_auth=False)
-            return [dict(item) for item in options.get("stations", []) if isinstance(item, Mapping) and item.get("active", True)]
+            cache = self._station_cache
+            if cache and cache[0] == self._identity and time.monotonic() - cache[1] < 5:
+                stations = cache[2]
+            else:
+                stations = self.client._call("GET", "/api/v1/setup/options", service_auth=False).get("stations", [])
+            return [dict(item) for item in stations if isinstance(item, Mapping) and item.get("active", True)]
 
     def _authenticate(self, username: str, password: str) -> dict[str, Any]:
         if self._identity:
-            self.clear_credentials()
+            self._clear_credentials()
         grant = self.client.authenticate_operator(username.strip(), password)
         user = grant.get("user") if isinstance(grant.get("user"), Mapping) else {}
         if user.get("must_change_password"):
@@ -723,14 +769,24 @@ class ReliabilityUploaderWorker:
             raise PlatformError("请先在平台网页完成首次登录改密，再登录上位机。", status=403)
         if self.presence is not None:
             try:
+                if getattr(self, "requested_bench", ""):
+                    self.presence.pending_bench = self.requested_bench
                 self.presence.connect()
-            except Exception:
+            except Exception as exc:
                 self.presence.disconnect()
                 try:
                     self.client.logout_operator()
                 except PlatformError:
                     pass
-                raise
+                code = getattr(exc, "status", None)
+                note = ("请核对台架、工厂授权和其他窗口正在运行的分区" if code in {401,403,409}
+                        else "请核对工位网络和平台连接")
+                if isinstance(exc, ValueError):
+                    note = "请核对正在运行的窗口与台架是否一致"
+                if isinstance(exc, PlatformError) and code == 403 and re.fullmatch(r"[a-zA-Z ]{1,80}", str(exc)):
+                    note += f"（{exc}）"
+                raise PlatformLoginError("platform_presence_failed", f"账号认证成功，首次工位上报失败。{note}。",
+                    platform_connection_diagnostics(), gateway_status=403 if code == 403 else 502, upstream_status=code) from exc
         self._identity = str(user.get("username") or username).strip()
         return {
             "access_token": "browser-session-managed-in-memory",
@@ -739,8 +795,14 @@ class ReliabilityUploaderWorker:
         }
 
     def clear_credentials(self) -> None:
-        with self._submission_lock:
-            self._clear_credentials()
+        self._switching.set()
+        try:
+            with self._submission_lock:
+                self._session_generation += 1
+                self._station_cache = None
+                self._clear_credentials()
+        finally:
+            self._switching.clear()
 
     def _clear_credentials(self) -> None:
         self._identity = ""
@@ -779,31 +841,71 @@ class ReliabilityUploaderWorker:
     def wake(self) -> None:
         self._wake.set()
 
+    def status(self) -> dict[str, Any]:
+        return {"running": bool(self._thread and self._thread.is_alive()),
+                "last_poll": self._last_poll, "poll_error": self._poll_error,
+                "queue": dict(self._queue_status), "transfer": dict(self._active_transfer)}
+
+    def _chunk_boundary(self, sequence, offset, size):
+        self._active_transfer = {"segment": sequence, "confirmed": offset, "size": size}
+        if self._switching.is_set() or self._stop.is_set():
+            raise YieldTransfer
+
     def process_once(self) -> int:
-        with self._submission_lock:
+        with self._cycle_lock:
             return self._process_once()
 
     def _process_once(self) -> int:
-        if not self._identity:
+        owner, generation = self._identity, self._session_generation
+        if not owner or self._switching.is_set():
             return 0
         count = 0
-        for item in self.outbox.due(limit=10, owner=self._identity):
-            if not item.submission_owner or item.submission_owner != self._identity:
-                continue
-            try:
-                self._process(item)
-            except (PlatformError, OSError, ValueError, KeyError, tarfile.TarError) as exc:
-                if item.state == "awaiting_classification":
-                    # Reconciliation failures must never turn into a mutating retry.
-                    self.outbox.update(item.execution_uuid, last_error=str(exc), next_attempt_at=time.time() + 30)
-                    count += 1
+        for item in self.outbox.due(limit=10, owner=owner):
+            with self._submission_lock:
+                if (self._switching.is_set() or self._stop.is_set()
+                        or self._session_generation != generation or owner != self._identity):
+                    break
+                if not item.submission_owner or item.submission_owner != owner:
                     continue
-                if item.manifest.get("archive_protocol") == "reliability_v1_csv" and isinstance(exc, PlatformError) and exc.status in {400, 409, 422}:
-                    self.outbox.update(item.execution_uuid, state="needs_verification", last_error=str(exc), review_reason="平台校验未通过，请核实后重新提交", next_attempt_at=0)
-                else:
-                    self.outbox.fail(item.execution_uuid, str(exc))
-            count += 1
+                try:
+                    self._process(item)
+                except YieldTransfer:
+                    self.outbox.update(item.execution_uuid, state="validating", next_attempt_at=0,
+                        last_error="会话切换，等待原提交账号登录后核对断点")
+                    break
+                except Exception as exc:
+                    self._record_failure(item, exc)
+                finally:
+                    self._active_transfer = {}
+                count += 1
+        if isinstance(self.outbox, Outbox):
+            self._queue_status = self.outbox.delivery_status(owner)
         return count
+
+    def _record_failure(self, item: OutboxItem, exc: Exception) -> None:
+        key = item.execution_uuid
+        status = getattr(exc, "status", None)
+        if item.remote_state == "PENDING" and isinstance(exc, ValueError) and "账号不一致" in str(exc):
+            self.outbox.update(key, state="sync_failed", last_error=str(exc), failure_kind="permission")
+        elif item.state in {"awaiting_classification", "pending_review"} and item.manifest.get("archive_protocol") == "reliability_v1_csv":
+            # Failed GETs remain read-only. Never send verification a second time.
+            self.outbox.update(key, last_error="平台回执核对失败：" + str(exc)[:500],
+                failure_kind={401: "auth", 403: "permission"}.get(status, "receipt"), next_attempt_at=time.time()+30)
+        elif status in {401, 403}:
+            self.outbox.update(key, state="sync_failed", failure_kind="auth" if status == 401 else "permission",
+                last_error="认证已过期，请原提交人重新登录" if status == 401 else "平台未授权，请核对账号权限和工位")
+        elif item.manifest.get("archive_protocol") == "reliability_v1_csv" and status in {400, 422}:
+            self.outbox.update(key, state="needs_verification", last_error=str(exc)[:500],
+                review_reason="平台校验未通过，请核实后重新提交", next_attempt_at=0)
+        elif isinstance(exc, FileNotFoundError) or (isinstance(exc, ValueError) and any(
+                text in str(exc) for text in ("冻结证据", "基线", "原始 CSV 已变更", "文件哈希不一致"))):
+            self.outbox.update(key, state="sync_failed", failure_kind="evidence",
+                last_error="封存证据异常，停止自动重试：" + str(exc)[:500])
+        elif status == 409 or isinstance(exc, (ValueError, KeyError, IndexError, TypeError, AttributeError)):
+            self.outbox.update(key, state="sync_failed", failure_kind="conflict" if status == 409 else "receipt",
+                last_error="回执待核对：" + str(exc)[:500], next_attempt_at=time.time()+30)
+        else:
+            self.outbox.fail(key, str(exc))
 
     @staticmethod
     def _validate_manifest(manifest: Mapping[str, Any]) -> None:
@@ -927,11 +1029,11 @@ class ReliabilityUploaderWorker:
                                        or detail.get("factory_submission_ready") is True):
             state = "archived" if item.manifest.get("origin") == "HISTORY" else "needs_verification"
         classified = detail.get("classification_state") == "CLASSIFIED"
-        self.outbox.update(item.execution_uuid, state=state, remote_state=status or ("CLASSIFIED" if classified else "UNCLASSIFIED"),
+        self.outbox.update(item.execution_uuid, state=state, failure_kind="", remote_state=status or ("CLASSIFIED" if classified else "UNCLASSIFIED"),
             submission_id=str(detail.get("submission_id") or item.submission_id),
             submission_revision=int(detail.get("submission_revision") or item.submission_revision),
             execution_code=str(detail.get("execution_code") or ""), last_error="",
-            review_reason=reason or ("工厂归档已就绪，请重新核实并显式提交审批" if factory and not status else "中央已归类；请在平台核实并显式送审" if classified and not status else "中央状态：" + (status or "待归类")),
+            review_reason=reason or review_text(detail, int(detail.get("submission_revision") or item.submission_revision), status) or ("工厂归档已就绪，请重新核实并显式提交审批" if factory and not status else "中央已归类；请在平台核实并显式送审" if classified and not status else "中央状态：" + (status or "待归类")),
             next_attempt_at=time.time() + 30 if state in {"awaiting_classification", "pending_review"} else 0)
 
     @staticmethod
@@ -953,6 +1055,10 @@ class ReliabilityUploaderWorker:
         frozen = json.loads(item.submission_payload) if item.submission_payload else {}
         # Existing approval/reconciliation reads are independent of local files and
         # preserve old pending payloads byte-for-byte, including pre-upgrade queues.
+        if item.state == "pending_review" and not (item.upload_id and item.remote_state == "PENDING" and item.submission_id):
+            raise ReceiptError("待审记录缺少完整回执标识，已停止写入")
+        if item.state == "awaiting_classification" and not item.upload_id:
+            raise ReceiptError("待归类记录缺少归档标识，已停止写入")
         if item.state == "awaiting_classification" and item.upload_id:
             detail = self.client.archive(item.upload_id)
             self._archive_identity(item, frozen, detail)
@@ -972,7 +1078,8 @@ class ReliabilityUploaderWorker:
             if frozen.get("transport") != "history_import" and receipt.get("submitter") != self._identity:
                 raise ValueError("审批回执与提交账号不一致")
             self._reconcile_archive(item, {**detail, "submission_status": receipt["status"],
-                "submission_revision": receipt["revision"], "execution_code": receipt.get("execution_code")})
+                "submission_revision": receipt["revision"], "execution_code": receipt.get("execution_code"),
+                "revisions": receipt.get("revisions")})
             return
         if manifest.get("origin") == "HISTORY" and frozen and frozen.get("transport") != "history_import":
             raise ValueError("旧历史记录已有冻结归档请求，必须先核对平台回执，不能按严格实测事实续传")
@@ -985,7 +1092,6 @@ class ReliabilityUploaderWorker:
         evidence = reference["files"]["telemetry/raw.csv"]
         verified_size, verified_sha256 = evidence["size_bytes"], evidence["sha256"]
         if not frozen:
-            from factory_hmi.desktop.operator_review import analysis_text
             summary = json.loads((csv_path.parent.parent / "analysis/summary.json").read_text(encoding="utf-8"))
             timing, quality, verdict = (summary.get(key) or {} for key in ("timing", "quality", "verdict"))
             config_path = csv_path.parent.parent / "config/execution.json"
@@ -1016,7 +1122,7 @@ class ReliabilityUploaderWorker:
                     "machine_status": machine, "automatic_verdict": auto,
                     "data_quality": "VALID" if float(quality.get("sample_completeness") or 0) >= .99 and machine == "completed" else "PARTIAL",
                     "clock_quality": "MISSING" if clock_missing else "VALID", "exception_count": sum(int(j.get("fault_count") or 0) for j in summary.get("joint_metrics") or []),
-                    "summary": analysis_text(summary)[:500]},
+                    "summary": _archive_summary(summary, context)},
                 "acceptance": criteria,
             }
             if domain_metadata(manifest)["data_domain"] != "FACTORY" and manifest.get("recording_scope") == "platform" and all(manifest.get(key) for key in _PROFILE_REQUIRED):
@@ -1057,6 +1163,10 @@ class ReliabilityUploaderWorker:
             detail = self.client.create_archive(create, producer + ":archive")
         archive_id = str(UUID(str(detail["id"])))
         self._archive_identity(item, frozen, detail)
+        if (item.failure_kind == "conflict" and detail.get("submission_status") in {"PENDING", "APPROVED", "REJECTED"}
+                and int(detail.get("submission_revision") or 0) > item.submission_revision):
+            self._reconcile_archive(item, detail)
+            return
         if history_import and (detail.get("submission_status") in {"PENDING", "APPROVED"}
                 or detail.get("current_verification") or detail.get("is_owner") is not True or detail.get("can_edit") is not True):
             self._reconcile_archive(item, detail, reason="复用已有中央归档；仅对账，不覆盖其核实或送审")
@@ -1078,16 +1188,19 @@ class ReliabilityUploaderWorker:
         if segment_capable:
             declared = json.loads(segment_manifest.read_text(encoding="utf-8"))
             receipt = self.client.archive_segments(archive_id, declared, producer + ":segments")
+            offsets = segment_offsets(declared["segments"], receipt)
             for segment in declared["segments"]:
                 sequence = segment["sequence"]
-                offset = int(receipt["segments"][sequence]["received_bytes"])
+                offset = offsets[sequence]
                 with (segment_manifest.parent / f"{sequence:06d}.csv").open("rb") as handle:
                     handle.seek(offset)
                     while chunk := handle.read(4 * 1024 * 1024):
                         receipt = self.client.archive_segment_chunk(archive_id, sequence, offset, chunk, f"{producer}:segment:{sequence}:{offset}")
-                        confirmed = int(receipt["segments"][sequence]["received_bytes"])
-                        if confirmed != offset + len(chunk): raise ValueError("分段上传回执不一致")
+                        confirmed = segment_offsets(declared["segments"], receipt)[sequence]
+                        if confirmed != offset + len(chunk):
+                            raise ReceiptError("分段上传回执不一致")
                         offset = confirmed
+                        self._chunk_boundary(sequence, offset, segment["size_bytes"])
             detail = self.client.archive_segments_complete(archive_id, producer + ":segments-complete")
         else:
             with csv_path.open("rb") as handle:
@@ -1099,6 +1212,7 @@ class ReliabilityUploaderWorker:
                         raise ValueError("归档分块回执偏移不一致")
                     offset = received
                     self.outbox.update(producer, next_chunk_index=offset)
+                    self._chunk_boundary(None, offset, create["size_bytes"])
         if detail.get("processing_state") != "READY":
             # The worker resets corrupt content to offset 0. After retransmitting
             # the unchanged frozen CSV, complete must re-run SHA256 validation.
@@ -1155,15 +1269,21 @@ class ReliabilityUploaderWorker:
             self.outbox.update(producer, submission_payload=json.dumps(frozen, ensure_ascii=False, sort_keys=True))
         submit = frozen["submit"]
         detail = self.client.archive_action(archive_id, "submit", submit, f"{producer}:submit:{submit['expected_submission_revision'] + 1}")
-        status = str(detail.get("submission_status") or "PENDING")
-        self.outbox.update(producer, state={"PENDING": "pending_review", "APPROVED": "approved", "REJECTED": "rejected"}.get(status, "pending_review"),
-            remote_state=status, submission_id=str(detail.get("submission_id") or ""), submission_revision=int(detail.get("submission_revision") or 0),
-            execution_code=str(detail.get("execution_code") or ""), review_reason="归档完成，等待审批" if status == "PENDING" else status,
-            next_attempt_at=time.time() + 10 if status == "PENDING" else 0, last_error="")
+        status = str(detail.get("submission_status") or "")
+        if status not in {"PENDING", "APPROVED", "REJECTED"} or not detail.get("submission_id"):
+            raise ReceiptError("送审回执不完整，等待核对")
+        self._reconcile_archive(item, detail)
 
     def _run(self) -> None:
         while not self._stop.is_set():
-            self.process_once()
+            try:
+                self.process_once()
+                self._last_poll, self._poll_error = time.time(), ""
+            except Exception as exc:
+                # A broken SQLite connection or corrupt row must not kill the only uploader.
+                self._poll_error = type(exc).__name__
+                logging.getLogger(__name__).warning("归档队列轮询失败 %s", self._poll_error)
+                self._stop.wait(min(5.0, max(1.0, self.poll_interval_s)))
             self._wake.wait(self.poll_interval_s)
             self._wake.clear()
 

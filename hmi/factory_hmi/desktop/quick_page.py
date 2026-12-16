@@ -3,7 +3,7 @@ from __future__ import annotations
 from factory_hmi.client import GatewayError
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
-    QGroupBox, QPushButton, QComboBox, QLineEdit, QDialog, QFormLayout,
+    QFrame, QPushButton, QComboBox, QLineEdit, QDialog, QFormLayout,
     QDialogButtonBox, QDoubleSpinBox, QCheckBox, QButtonGroup)
 
 
@@ -15,17 +15,14 @@ class QuickVerificationPage(QWidget):
         self.sample_validator = sample_validator
         self.setObjectName('quickVerificationPage')
         self.setStyleSheet("""
-            QWidget#quickVerificationPage { background: #f3f5f8; }
-            QGroupBox#quickCard { background: #fff; border: 1px solid #d7dfe7;
-                border-radius: 6px; margin-top: 12px; padding: 12px 10px 10px;
-                font-weight: 700; color: #173a58; }
-            QGroupBox#quickCard::title { subcontrol-origin: margin; left: 12px;
-                padding: 0 5px; background: #f3f5f8; }
+            QWidget#quickVerificationPage { background: transparent; }
+            QLabel#quickGuide { background: #eaf0fd; color: #3257ad; padding: 8px; border-radius: 6px; }
+            QDialog#quickRun { background: white; }
             QPushButton#quickPreset { background: #fff; color: #24435e;
-                border: 1px solid #c8d5e1; min-height: 28px; max-height: 36px; }
+                border: 1px solid #c8d5e1; min-height: 36px; max-height: 54px; padding: 4px 8px; }
             QPushButton#quickPreset:hover { background: #edf4fa; }
             QPushButton#quickPreset:checked { background: #e3f0fc;
-                color: #165fa5; border: 2px solid #2e73b9; }
+                color: #234ccc; border: 1px solid #315ee6; }
             QPushButton#quickPreset:disabled { color: #95a0ac; background: #f0f3f6; }
         """)
         self.profiles = {}
@@ -38,32 +35,73 @@ class QuickVerificationPage(QWidget):
         self._loading = False
         self._buttons = []
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(12)
+        heading = QHBoxLayout()
         title = QLabel('工厂快速验证')
         title.setObjectName('pageHeading')
-        layout.addWidget(title)
-        note = QLabel('选择部位与供电方式 → 填写运行小时数 → 确认首帧反馈并循环验证\n'
-                      '使用本机配置和内置轨迹，速度固定 1 倍。原始记录与摘要保存在本机。')
-        note.setObjectName('pageDescription'); note.setWordWrap(True); layout.addWidget(note)
+        heading.addWidget(title)
+        heading.addStretch()
+        note = QLabel('使用本机配置和内置轨迹  ·  固定 1 倍速')
+        note.setObjectName('pageDescription')
+        heading.addWidget(note)
+        layout.addLayout(heading)
+        steps = QHBoxLayout()
+        for index, step in enumerate(('选择部位与供电', '填写运行时长', '确认首帧反馈', '循环验证', '本机留存'), 1):
+            guide = QLabel(f'{index}   {step}')
+            guide.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            guide.setObjectName('quickGuide')
+            steps.addWidget(guide, 1)
+        layout.addLayout(steps)
+
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        layout.addLayout(cards)
         self.selection_group = QButtonGroup(self)
         self.selection_group.setExclusive(True)
-        choices = QGroupBox('选择验证部位'); choices.setObjectName('quickCard')
-        self.grid = QGridLayout(choices)
-        layout.addWidget(choices)
-        settings = QGroupBox('本次验证'); settings.setObjectName('quickCard')
-        form = QFormLayout(settings)
+        choices = QFrame()
+        choices.setObjectName('contentCard')
+        parts = QVBoxLayout(choices)
+        parts.setContentsMargins(16, 14, 16, 14)
+        parts.setSpacing(14)
+        parts_title = QLabel('选择验证部位')
+        parts_title.setObjectName('sectionBand')
+        parts.addWidget(parts_title)
+        self.grid = QGridLayout()
+        self.grid.setSpacing(10)
+        parts.addLayout(self.grid, 1)
+        local = QLabel('原始记录与摘要保存在本机。')
+        local.setObjectName('pageDescription')
+        parts.addWidget(local)
+        cards.addWidget(choices, 2)
+        settings = QFrame()
+        settings.setObjectName('contentCard')
+        form = QGridLayout(settings)
+        form.setContentsMargins(18, 14, 18, 14)
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(10)
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
+        settings_title = QLabel('本次验证')
+        settings_title.setObjectName('sectionBand')
+        form.addWidget(settings_title, 0, 0, 1, 2)
         self.test_case = QLabel('等待选择部位')
-        form.addRow('测试项目', self.test_case)
+        form.addWidget(QLabel('测试项目'), 1, 0)
+        form.addWidget(self.test_case, 1, 1, 1, 3)
         self.sample = QLineEdit()
         self.sample.setMaxLength(200)
         self.sample.setPlaceholderText('模块编号或 SN，可自由填写，保留前导零')
-        form.addRow('样机标识', self.sample)
+        form.addWidget(QLabel('样机标识'), 2, 0)
+        form.addWidget(self.sample, 2, 1, 1, 3)
         self.power_source = QComboBox()
         self.power_source.addItem('外部供电', 'external')
         self.power_source.addItem('PLC 供电（自动控制）', 'plc')
-        form.addRow('供电方式', self.power_source)
+        form.addWidget(QLabel('供电方式'), 3, 0)
+        form.addWidget(self.power_source, 3, 1, 1, 3)
         self.power_note = QLabel()
         self.power_note.setWordWrap(True)
-        form.addRow(self.power_note)
+        self.power_note.setObjectName('pageDescription')
+        form.addWidget(self.power_note, 4, 0, 1, 4)
         self.power_source.currentIndexChanged.connect(self._power_source_changed)
         self._power_source_changed()
         self.primary_can = QComboBox(); self.secondary_can = QComboBox()
@@ -72,19 +110,24 @@ class QuickVerificationPage(QWidget):
             widget.currentTextChanged.connect(self._mapping_changed)
         self.primary_label = QLabel('CAN 接口')
         self.secondary_label = QLabel('右侧 CAN')
-        form.addRow(self.primary_label, self.primary_can)
-        form.addRow(self.secondary_label, self.secondary_can)
+        form.addWidget(self.primary_label, 5, 0)
+        form.addWidget(self.primary_can, 5, 1)
+        form.addWidget(self.secondary_label, 5, 2)
+        form.addWidget(self.secondary_can, 5, 3)
         self.asset = QLabel('等待选择部位'); self.asset.setWordWrap(True)
-        form.addRow('内置轨迹', self.asset)
+        form.addWidget(QLabel('内置轨迹'), 6, 0)
+        form.addWidget(self.asset, 6, 1, 1, 3)
         self.mapping_note = QLabel(); self.mapping_note.setWordWrap(True)
-        form.addRow('电机映射', self.mapping_note)
+        form.addWidget(QLabel('电机映射'), 7, 0)
+        form.addWidget(self.mapping_note, 7, 1, 1, 3)
         self.reload_button = QPushButton('重新读取配置与轨迹')
         self.reload_button.setObjectName('outlineButton')
         self.reload_button.clicked.connect(self._prepare)
-        form.addRow(self.reload_button)
-        layout.addWidget(settings)
+        form.addWidget(self.reload_button, 0, 2, 1, 2, Qt.AlignmentFlag.AlignRight)
+        cards.addWidget(settings, 3)
         self.detail = QLabel('正在读取本机验证目录…'); self.detail.setWordWrap(True)
-        self.detail.setMinimumHeight(48); layout.addWidget(self.detail)
+        self.detail.setObjectName('qualityLine')
+        layout.addWidget(self.detail)
         buttons = QHBoxLayout()
         self.run_button = QPushButton('运行…'); self.run_button.setObjectName('primaryButton')
         self.pause_button = QPushButton('暂停'); self.pause_button.setObjectName('outlineButton')
@@ -92,7 +135,11 @@ class QuickVerificationPage(QWidget):
         self.end_button = QPushButton('正常结束测试'); self.end_button.setObjectName('outlineButton')
         self.abort_button = QPushButton('软件失能'); self.abort_button.setObjectName('criticalOutlineButton')
         for button in [self.run_button, self.pause_button, self.resume_button, self.end_button, self.abort_button]:
-            button.setMinimumHeight(40); buttons.addWidget(button)
+            if button is self.abort_button:
+                buttons.addStretch()
+            button.setMinimumHeight(38)
+            button.setMinimumWidth(106)
+            buttons.addWidget(button)
         self.run_button.clicked.connect(self._ask_run)
         self.pause_button.clicked.connect(lambda: self._action('暂停', self.client.playback_pause))
         self.resume_button.clicked.connect(lambda: self._action('继续', self.client.playback_resume))
@@ -180,7 +227,16 @@ class QuickVerificationPage(QWidget):
 
     def _ask_run(self):
         dialog = QDialog(self); dialog.setWindowTitle('快速验证运行')
+        dialog.setObjectName('quickRun')
+        dialog.setMinimumWidth(490)
         form = QFormLayout(dialog)
+        form.setContentsMargins(20, 18, 20, 18)
+        form.setSpacing(14)
+        identity = QLabel(f'{self.test_case.text()}   ·   {self.sample.text()}')
+        identity.setTextFormat(Qt.TextFormat.PlainText)
+        identity.setWordWrap(True)
+        identity.setObjectName('sectionBand')
+        form.addRow(identity)
         hours = QDoubleSpinBox(); hours.setDecimals(3); hours.setRange(.001, 10000); hours.setValue(1)
         hours.setSuffix(' 小时'); form.addRow('循环运行时间', hours)
         external = self.power_source.currentData() == 'external'
@@ -189,6 +245,7 @@ class QuickVerificationPage(QWidget):
              '按默认参数打开所需 PLC 通道，连接 CAN、扫描并使能电机，\n')
             + '预检通过并确认轨迹首帧反馈后，以 1 倍速循环。')
         explanation.setWordWrap(True)
+        explanation.setObjectName('qualityLine')
         form.addRow(explanation)
         safety = QCheckBox(('已接通外部电源，并确认支撑、运动范围及物理急停安全' if external else
                             '已确认机器人支撑、运动范围和物理急停安全'))
@@ -272,7 +329,7 @@ class QuickVerificationPage(QWidget):
 
     def _end(self):
         self.end_button.setEnabled(False)
-        self.detail.setText('已请求正常结束，请等待工位回执…')
+        self.detail.setText('已请求正常结束，请等待工位回执。是否自动回位及失能取决于本次配置。')
         self.runner('结束快速验证', self.client.quick_end, self._received, quiet=True,
                     on_failure=self._failed, on_finished=self._finished)
 

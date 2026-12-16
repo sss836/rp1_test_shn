@@ -18,6 +18,7 @@ from factory_hmi import FactoryController, StationState
 from factory_hmi.client import GatewayClient
 from factory_hmi.core.backend import FakeMotorBackend, MotorSafetyError
 from factory_hmi.core.service import FactoryService
+from factory_hmi.core import report_jobs
 from factory_hmi.gateway.app import GatewayHub, GatewayRuntime, create_app
 from factory_hmi.gateway.lease import ControlLease, LeaseConflict, validate_lease_timeout
 from scripts.log_motor_telemetry import MotorTelemetryRecorder
@@ -36,6 +37,7 @@ def until(predicate, timeout=2):
 
 def runtime_for(controller, callback=None, timeout=.15):
     runtime = GatewayRuntime.__new__(GatewayRuntime)
+    runtime._process = None  # in-process fake controller, no gateway subprocess
     runtime.controller = controller
     runtime.lease = ControlLease(timeout)
     runtime._stop = threading.Event()
@@ -245,7 +247,7 @@ class RecordingSafetyTests(unittest.TestCase):
                 with self.subTest(phase=phase):
                     recorder=MotorTelemetryRecorder(backend.motors,list(config.entries),'/tmp/not-created.csv',
                         quiet=True, local_only=True, sample_provider=backend.read_samples)
-                    recorder._writer=Mock()
+                    recorder._writer=Mock(_thread=None)
                     recorder._file=Mock()
                     if phase=='write': recorder._writer.writerow.side_effect=OSError(28,'synthetic ENOSPC')
                     else:
@@ -421,8 +423,8 @@ class RecordingSafetyTests(unittest.TestCase):
         original=MotorTelemetryRecorder._open_csv
         def fail_writer(recorder):
             original(recorder)
-            recorder._writer=Mock()
-            recorder._writer.writerow.side_effect=OSError(28,'synthetic ENOSPC')
+            # Fail only the enqueue, keep the segmented writer and its real drain/close.
+            recorder._writer.writerow=Mock(side_effect=OSError(28,'synthetic ENOSPC'))
         with tempfile.TemporaryDirectory() as temp:
             root=Path(temp)
             controller=FactoryController(config,backend,enable_recording=True,record_output=root/'raw.csv')
@@ -457,13 +459,21 @@ class RecordingSafetyTests(unittest.TestCase):
                 service.arm()
                 service.start(test_case_id='synthetic',robot_id='fake-sample',record=True,recording_scope='local',loop=False)
                 self.assertTrue(service.controller.wait(2))
-                for thread in list(service._report_threads):thread.join(3)
+                service.wait_for_reports(timeout=10)
                 self.assertEqual(service._report_errors,{})
                 self.assertEqual(len(service.execution_history()),1)
                 summary=service.report_manager.summary(service.execution_history()[0]['test_id'])
                 self.assertEqual(summary['timing']['ended_at'],service.controller.playback.snapshot()['ended_at'])
                 self.assertTrue(service.record_file().is_file())
-            finally:service.disconnect()
+            finally:
+                service.disconnect()
+                # A ready receipt can precede the dispatcher's final database read.
+                # Keep this test's temporary database alive until that read is done.
+                with report_jobs._dispatch_lock:
+                    worker = report_jobs._dispatchers.get(Path(service.report_manager.data_root).resolve())
+                if worker is not None:
+                    worker.join(timeout=5)
+                    self.assertFalse(worker.is_alive(), "report dispatcher did not exit")
 
 
 if __name__=='__main__':unittest.main()

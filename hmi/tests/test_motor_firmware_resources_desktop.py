@@ -135,7 +135,10 @@ def test_resource_gateway_routes_require_token_but_never_take_control_lease(tmp_
     ]))
     assert [row.status_code for row in responses]==[401,200,200]
     resources.check.assert_called_once();resources.download.assert_called_once_with('a'*32)
-    assert not app.state.runtime._sessions
+    # Injecting a controller creates exactly one shared runtime at lifespan startup.
+    assert set(app.state.runtime._sessions) == {"shared"}
+    lease = app.state.runtime._sessions["shared"].lease.snapshot()
+    assert lease.owner is None and lease.generation == 0
 
 
 def test_resource_coordinator_rejects_account_change_after_catalog(tmp_path,monkeypatch):

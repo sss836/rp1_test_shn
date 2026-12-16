@@ -4,6 +4,7 @@
 #pragma once
 // #include <spdlog/sinks/basic_file_sink.h>
 #include <spdlog/spdlog.h>
+#include <atomic>
 #include <stdint.h>
 #include <string.h>
 #include <iostream>
@@ -201,6 +202,10 @@ class MotorDriver {
     using LroObservation = std::tuple<uint64_t, double, uint8_t>;
     virtual std::optional<LroObservation> get_lro_feedback_observation() const { return std::nullopt; }
 
+    // RP type 6: sequence, monotonic seconds, rad, rad/s, A, motor °C, MOS °C, fault word.
+    using RpObservation = std::tuple<uint64_t, double, float, float, float, float, float, uint16_t>;
+    virtual std::optional<RpObservation> get_rp_feedback_observation() const { return std::nullopt; }
+
     /**
      * @brief Requests a real-time status update from the physical motor.
      *
@@ -284,7 +289,7 @@ class MotorDriver {
      *
      * @return The error ID of the motor.
      */
-    virtual uint8_t get_error_id() { return error_id_; }
+    virtual uint16_t get_error_id() { return error_id_; }
 
     /**
      * @brief Retrieves the current position of the motor.
@@ -314,6 +319,7 @@ class MotorDriver {
     virtual float get_motor_current() { return motor_current_; }
 
     // Unavailable observations are NaN or nullopt, including before the first frame.
+    virtual float get_motor_mos_temperature() const { return std::numeric_limits<float>::quiet_NaN(); }
     virtual float get_motor_iq_current() const { return std::numeric_limits<float>::quiet_NaN(); }
     virtual float get_motor_dc_bus_voltage() const { return std::numeric_limits<float>::quiet_NaN(); }
     virtual float get_motor_dc_bus_current() const { return std::numeric_limits<float>::quiet_NaN(); }
@@ -333,9 +339,10 @@ class MotorDriver {
     std::shared_ptr<spdlog::logger> logger_;
     uint16_t motor_id_{0};
 
-    uint8_t motor_control_mode_{0};  // 0:none 1:mit 2:pos 3:spd
+    std::atomic<uint8_t> motor_control_mode_{0};  // 0:none 1:mit 2:pos 3:spd
 
-    std::atomic<uint8_t> error_id_{0};
+    // RP telemetry supplies a 16-bit fault word. Do not drop the upper byte.
+    std::atomic<uint16_t> error_id_{0};
 
     double motor_zero_offset_{0.f};
     std::atomic<float> motor_pos_{0.f};

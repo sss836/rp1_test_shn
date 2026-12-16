@@ -81,6 +81,8 @@ class MotorSample:
     torque_kt_nm_a: float = float("nan")
     torque_source: str = "drive_reported"
     feedback_sequence: int | None = None
+    motor_current_a: float = float("nan")
+    mos_temperature_c: float = float("nan")
 
     @property
     def position(self) -> float:
@@ -137,6 +139,8 @@ class MotorSample:
             "timestamp_s": json_number(self.timestamp_s),
             "feedback_age_s": json_number(self.feedback_age_s),
             "iq_current_a": json_number(self.iq_current_a),
+            "motor_current_a": json_number(self.motor_current_a),
+            "mos_temperature_c": json_number(self.mos_temperature_c),
             "drive_enabled": self.drive_enabled,
             "feedback_header": self.feedback_header,
             "feedback_sequence": self.feedback_sequence,

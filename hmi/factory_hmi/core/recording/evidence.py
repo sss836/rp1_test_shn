@@ -28,9 +28,10 @@ class EvidenceReducer:
    if s['min'] is None or n<s['min']:s['min']=n;s['min_time_s']=t
    if s['max'] is None or n>s['max']:s['max']=n;s['max_time_s']=t
    if key.endswith('_error_id'):
-    current=int(n)!=0;fault|=current
-    if current and not self.active.get(key):episodes.append(dict(channel=key,code=int(n),started_s=t,sample=seq))
-    if not current and self.active.get(key):self.event_index.write(json.dumps(dict(type='fault_recovered',channel=key,time_s=t,sample=seq))+'\n')
+    current=int(n);previous=self.active.get(key,0);fault|=bool(current)
+    if current and not previous:episodes.append(dict(channel=key,code=current,started_s=t,sample=seq))
+    if previous and previous!=current:
+     self.event_index.write(json.dumps(dict(type='fault_changed' if current else 'fault_recovered',channel=key,previous_code=previous,code=current,time_s=t,sample=seq))+'\n')
     self.active[key]=current
   for event in episodes:self.event_index.write(json.dumps(dict(type='fault_started',**event))+'\n')
   if fault:
@@ -47,7 +48,7 @@ class EvidenceReducer:
   for key,s in self.stats.items():
    metrics[key]={k:v for k,v in s.items() if k not in {'sum','sum_sq'}}
    metrics[key]['mean']=s['sum']/s['count'] if s['count'] else None
-   if key.endswith(('_spd_rad_s','_torque_nm')):metrics[key]['rms']=math.sqrt(s['sum_sq']/s['count']) if s['count'] else None
+   if key.endswith(('_spd_rad_s','_torque_nm','_motor_current_a')):metrics[key]['rms']=math.sqrt(s['sum_sq']/s['count']) if s['count'] else None
   self.trend.write(json.dumps(dict(schema_version='window-stat-v1',method='point-mean-exact-v1',start_s=self.window*self.window_s,end_s=(self.window+1)*self.window_s,metrics=metrics),allow_nan=False)+'\n');self.stats={}
  def close(self):
   self.flush_window()

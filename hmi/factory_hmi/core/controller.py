@@ -186,6 +186,8 @@ class FactoryController:
         self.enable_motors()
 
     def discover_motors(self) -> None:
+        if self.config.raw.get("chain_scan_only"):
+            raise FactoryControllerError("只读扫描期间，请在电机串联测试页接入选中电机")
         with self._lock:
             # Maintenance takes exclusive ownership by closing the discovery
             # transport. A later explicit scan must reopen it without enabling.
@@ -214,6 +216,8 @@ class FactoryController:
                 self._motor_recovery_active.clear()
 
     def enable_motors(self) -> None:
+        if self.config.raw.get("chain_scan_only"):
+            raise FactoryControllerError("只读扫描不能使能")
         with self._lock:
             self.state_machine.require(StationState.CONNECTED)
             if self.backend.motors_enabled:
@@ -446,6 +450,8 @@ class FactoryController:
                 self._motor_recovery_active.clear()
 
     def load_trajectory(self, path: Path | str) -> TrajectoryData:
+        if self.config.limb == "motor_chain":
+            raise FactoryControllerError("独立串联测试不允许整组轨迹回放，请重新配置对应总成")
         with self._lock:
             if self._manual is not None and self._manual.active:
                 raise FactoryControllerError(
@@ -644,13 +650,18 @@ class FactoryController:
                     "manual control is unavailable during motor zeroing"
                 )
             manual = self._manual
+        chain = self.config.limb == "motor_chain"
+        if chain:
+            from .chain_session import check_samples
+            checked = check_samples(self)
         if manual is None or not manual.active:
-            samples = self.backend.read_samples()
+            samples = checked if chain else self.backend.read_samples()
             initial = np.asarray(
                 [sample.pos_rad for sample in samples],
                 dtype=np.float64,
             )
-            self._stop_position_hold()
+            if not chain:
+                self._stop_position_hold()
             manual = ManualControlSession(
                 self.backend,
                 self.config,
@@ -658,6 +669,8 @@ class FactoryController:
                 on_fault=self._on_manual_fault,
             )
             manual.move(targets_rad, speed_rad_s=speed_rad_s)
+            if chain:
+                self._stop_position_hold()
             with self._lock:
                 self._manual = manual
                 self._last_samples = samples
@@ -700,6 +713,8 @@ class FactoryController:
             self._fault = None
 
     def reset(self, *, to_default: bool = False) -> None:
+        if to_default and self.config.limb == "motor_chain":
+            raise FactoryControllerError("串联测试没有机构默认位置")
         if not to_default:
             self.reset_motor_fault()
             return
@@ -1081,6 +1096,16 @@ class FactoryController:
                 normalized.append(index)
         if not normalized:
             raise ValueError("at least one motor is required for zeroing")
+        if self.config.limb == "motor_chain":
+            if self.config.raw["chain_scan_only"] or self.backend.motors_enabled or self.position_hold_active:
+                raise FactoryControllerError("请先接入电机并失能后再标零")
+            if self.backend.motor_protocols_pending():
+                raise FactoryControllerError("请等待读取固件和协议完成")
+            biased = [self.config.entries[i].motor_id for i in normalized if self.config.entries[i].zero_offset != 0]
+            if biased:
+                raise FactoryControllerError(f"ID {biased} 零偏非零，无法核对机械零位。请将零偏设为 0 后重新接入，整批未执行")
+        if any(self.config.entries[i].motor_type == "RP" for i in normalized):
+            raise FactoryControllerError("RP 缺少可验证的标零回执，整批未执行")
 
         with self._lock:
             self.state_machine.require(StationState.CONNECTED)
@@ -1103,6 +1128,85 @@ class FactoryController:
             zeroing.abort("direct zeroing requested")
         with self._lock:
             self._zeroing = None
+
+        if self.config.limb == "motor_chain":
+            from .chain_session import check_samples
+
+            ids = [int(self.config.entries[i].motor_id) for i in normalized]
+            completed: list[int] = []
+            uncertain: list[int] = []
+            confirmed: list[dict[str, Any]] = []
+            pending: list[dict[str, Any]] = []
+            error = ""
+
+            def fresh_disabled_samples() -> list[MotorSample]:
+                # Even a recent reply may predate the disable or the previous
+                # write. Only accept an observation from this read-only query.
+                self._check_motor_operation_cancelled()
+                before = self.backend.read_samples()
+                requested = time.monotonic()
+                self.backend.refresh_feedback()
+                current = check_samples(self)
+                for old, new in zip(before, current, strict=True):
+                    if (new.timestamp_s <= requested or new.timestamp_s <= old.timestamp_s
+                            or (old.feedback_sequence is not None and (
+                                new.feedback_sequence is None or new.feedback_sequence <= old.feedback_sequence))):
+                        raise FactoryControllerError(f"ID {new.motor_id} 未取得新的反馈")
+                    # Legacy LRO has no drive bit. V1.03 requires explicit off.
+                    if new.drive_enabled or (new.lro_protocol_profile == "v1.03" and new.drive_enabled is not False):
+                        raise FactoryControllerError(f"ID {new.motor_id} 未确认失能")
+                self._last_samples = current
+                self.state_machine.require(StationState.CONNECTED)
+                if (not self.backend.connected or self.backend.motors_enabled
+                        or self.backend.control_generation != generation
+                        or self.backend.motor_protocols_pending()):
+                    raise FactoryControllerError("连接、使能状态或电机协议已改变")
+                self._check_motor_operation_cancelled()
+                return current
+
+            with self._lock:
+                self._default_return_stop.clear()
+                self._motor_recovery_active.set()
+                try:
+                    self.backend.disable_motors()
+                    generation = self.backend.control_generation
+                    fresh_disabled_samples()
+                    for index, motor_id in zip(normalized, ids, strict=True):
+                        fresh_disabled_samples()
+                        # A failed call may already have written to flash.
+                        # Never retry or automatically advance past it.
+                        uncertain.append(motor_id)
+                        result = self.backend.submit_motor_zero(index, force_on_error=False)
+                        if result is MotorZeroResult.CONFIRMED:
+                            # Match MotorDriver::judgment_accuracy_threshold.
+                            if abs(fresh_disabled_samples()[index].pos_rad) > 0.01:
+                                raise FactoryControllerError(f"ID {motor_id} 回读位置未归零")
+                            destination = confirmed
+                        elif result is MotorZeroResult.SUBMITTED_PENDING_REBOOT:
+                            destination = pending
+                        else:
+                            raise FactoryControllerError(f"ID {motor_id} 标零回执未确认")
+                        destination.append({
+                            "index": index, "motor_id": motor_id,
+                            "joint_name": self.config.entries[index].joint_name,
+                            "acknowledged": result is MotorZeroResult.CONFIRMED,
+                            "status": result.value,
+                        })
+                        completed.append(uncertain.pop())
+                except Exception as exc:
+                    if not completed and not uncertain:
+                        raise FactoryControllerError(f"标零中止，未执行 ID {ids}。{exc}") from exc
+                    skipped = ids[len(completed) + len(uncertain):]
+                    error = (f"标零中止，已提交 ID {completed}，结果待核实 ID {uncertain}，"
+                             f"未执行 ID {skipped}。{exc}。请现场核实，勿重复下发。")
+                finally:
+                    self._motor_recovery_active.clear()
+            return {
+                "zeroed": confirmed, "pending_reboot": pending,
+                "warnings": [error] if error else [], "motors_enabled": self.backend.motors_enabled,
+                "completed_ids": completed, "uncertain_ids": uncertain,
+                "skipped_ids": ids[len(completed) + len(uncertain):], "error": error,
+            }
 
         # The hardware protocol requires set-zero while drives are unlocked.
         # Disable every motor because the position-hold path sends batched
@@ -1194,6 +1298,8 @@ class FactoryController:
         return playback.wait_recording(remaining)
 
     def _refresh_snapshot_feedback_locked(self) -> None:
+        if self.config.raw.get("chain_scan_only"):
+            return
         read_error = None
         read_attempted = False
         if self.backend.connected and self.state_machine.state not in {

@@ -31,7 +31,54 @@ DEFAULT_CONFIG = CONFIG_ROOT / "limb_motors.yaml"
 DEFAULT_ZERO_CONFIG = CONFIG_ROOT / "set_zero.yaml"
 DEFAULT_SCENE_XML = DESCRIPTION_ROOT / "mjcf" / "rp1_flat.xml"
 BATCH_MIT_INTERFACE_TYPES = {"canfd", "ethercanfd"}
-BATCH_MIT_MOTOR_TYPES = {"EVO", "LRO", "XYN"}
+BATCH_MIT_MOTOR_TYPES = {"EVO", "LRO", "XYN", "RP"}
+_FLOAT32_MAX = float(np.finfo(np.float32).max)
+
+# roboparty_motors a5c930a, src/drivers/rp. Model indices are not LRO indices.
+RP_MODELS = ("RP_6562", "RP_8462", "RP_10062")
+RP_MAX_SPEED = (20.94395, 16.23156, 13.6135679)
+RP_MAX_TORQUE = (34., 42., 140.)
+RP_SLOTS = 7
+
+
+def rp_model_index(value: Any) -> int:
+    if isinstance(value, str):
+        name = value.strip().upper()
+        if name in RP_MODELS:
+            return RP_MODELS.index(name)
+        if name in ("0", "1", "2"):
+            return int(name)
+    if type(value) is int and 0 <= value < len(RP_MODELS):
+        return value
+    raise ValueError(f"RP 型号 {value!r} 无效，请选 0 / RP_6562、1 / RP_8462 或 2 / RP_10062")
+
+
+def validate_rp_buses(entries) -> None:
+    """RP broadcasts all slots at once. Never mix encoders on a physical bus."""
+    rp_buses = {e.interface for e in entries if e.motor_type.upper() == "RP"}
+    if not rp_buses:
+        return
+    slots = set()
+    buses = {}
+    for entry in entries:
+        if entry.interface not in rp_buses:
+            continue
+        key = (entry.backend, entry.interface_type, entry.motor_type)
+        if entry.motor_type != "RP" or buses.setdefault(entry.interface, key) != key:
+            raise ValueError(f"{entry.interface} 上 RP 必须独占同一 CAN-FD 总线，不能混用协议")
+        slot = (entry.interface, entry.motor_id)
+        if slot in slots:
+            raise ValueError(f"{entry.interface} 上 RP 电机 ID {entry.motor_id} 重复")
+        slots.add(slot)
+
+
+def validate_rp_command(entry, position, velocity, kp, kd, torque):
+    # Reject commands before the first bus write; silent SDK clipping changes the trajectory.
+    model = entry.motor_model
+    if (abs(position - entry.zero_offset) > 6.283185 or
+            abs(velocity) > RP_MAX_SPEED[model] or abs(torque) > RP_MAX_TORQUE[model] or
+            not 0 <= kp <= 500 or not 0 <= kd <= 100):
+        raise ValueError(f"{entry.interface}#{entry.motor_id} {RP_MODELS[model]} 指令超出协议范围")
 
 
 LIMB_JOINT_NAMES = {
@@ -192,6 +239,21 @@ class MotorEntry:
     lro_protocol: LroProtocolExpectation | None = None
 
     def __post_init__(self) -> None:
+        if self.motor_type.upper() == "RP":
+            if self.motor_type != "RP" or self.interface_type not in BATCH_MIT_INTERFACE_TYPES or self.backend != "socketcan":
+                raise ValueError("RP 电机仅支持 SocketCAN 的 CAN-FD 接口")
+            if type(self.motor_id) is not int or not 1 <= self.motor_id <= RP_SLOTS:
+                raise ValueError("RP 电机 ID 必须为 1–7")
+            if type(self.motor_model) is not int or not 0 <= self.motor_model < len(RP_MODELS):
+                raise ValueError("RP 型号索引必须为 0、1 或 2")
+            if not self.interface or self.interface != self.interface.strip() or "\x00" in self.interface:
+                raise ValueError("RP 总线名称不能为空或含首尾空格、空字符")
+            if type(self.master_id_offset) is not int or self.master_id_offset != 0 or self.lro_protocol is not None:
+                raise ValueError("RP 不使用雷赛协议配置，master_id_offset 应为 0")
+            if (not math.isfinite(self.zero_offset) or abs(self.zero_offset) > float(np.finfo(np.float32).max)
+                    or self.sign not in (-1, 1)
+                    or not 0 <= self.kp <= 500 or not 0 <= self.kd <= 100):
+                raise ValueError("请检查 RP 零偏、方向和增益范围（Kp 0–500，Kd 0–100）")
         if self.lro_protocol is not None and (
             not isinstance(self.lro_protocol, LroProtocolExpectation)
             or self.motor_type.upper() != "LRO"
@@ -205,6 +267,13 @@ class MotorEntry:
         if self.lro_protocol is not None:
             return self.lro_protocol.profile
         return "legacy" if self.motor_type.upper() == "LRO" else None
+
+
+@dataclass(frozen=True, kw_only=True)
+class ChainMotorEntry(MotorEntry):
+    """Keep bench addressing rules even with entries alone or dataclasses.replace()."""
+
+    scan_only: bool
 
 
 def add_motors_python_paths(root: Path = MOTORS_ROOT) -> None:
@@ -294,9 +363,25 @@ def close_chain_motor_indices(config: dict[str, Any], limb: str, motor_count: in
     return indices[0], indices[1]
 
 
+def _configured_names(config: dict[str, Any], limb: str) -> list[str]:
+    # The isolated bench has no URDF and is never a valid fixed-limb alias.
+    if limb != "motor_chain":
+        return limb_joint_names(limb)
+    ids = _require_list(config, "motor_id")
+    if (type(config.get("chain_scan_only")) is not bool
+            or not 1 <= len(ids) <= 7
+            or any(type(i) is not int or not 1 <= i <= 7 for i in ids)
+            or ids != sorted(set(ids)) or config.get("motor_num") != [len(ids)]
+            or config.get("motor_interface_type") != ["canfd"]
+            or config.get("motor_type") not in (["RP"], ["LRO"])):
+        raise ValueError("独立电机链必须使用单一 CAN-FD 协议及 1～7 内不重复、升序的 ID")
+    return [f"motor_{i}" for i in ids]
+
+
 def limb_motor_entries(config: dict[str, Any], limb: str) -> list[MotorEntry]:
-    limb = canonical_limb(limb)
-    joint_names = limb_joint_names(limb)
+    joint_names = _configured_names(config, limb)
+    entry_class = ChainMotorEntry if limb == "motor_chain" else MotorEntry
+    chain_options = {"scan_only": config["chain_scan_only"]} if limb == "motor_chain" else {}
     motor_nums = _exact_list(config, "motor_num", len(_require_list(config, "motor_interface")), int)
     motor_count = sum(motor_nums)
     if motor_count != len(joint_names):
@@ -305,8 +390,14 @@ def limb_motor_entries(config: dict[str, Any], limb: str) -> list[MotorEntry]:
     bus_count = len(motor_nums)
     motor_ids = _exact_list(config, "motor_id", motor_count, int)
     interfaces = _exact_list(config, "motor_interface", bus_count, str)
+    if isinstance(config.get("motor_interface_type"), str):
+        config = dict(config, motor_interface_type=[config["motor_interface_type"]])
     interface_types = _bus_values(config, "motor_interface_type", bus_count, lambda value: str(value).lower())
-    motor_types = _bus_values(config, "motor_type", bus_count, lambda value: str(value).upper())
+    if isinstance(config.get("motor_type"), str):
+        config = dict(config, motor_type=[config["motor_type"]])
+    motor_types = _bus_values(config, "motor_type", bus_count, lambda value: str(value).strip().upper())
+    if "RP" in motor_types and any(type(n) is not int or n <= 0 for n in config["motor_num"]):
+        raise ValueError("含 RP 的配置要求每组 motor_num 为正整数")
     if "motor_backend" in config:
         raw_backends = config["motor_backend"]
         if isinstance(raw_backends, str):
@@ -322,7 +413,7 @@ def limb_motor_entries(config: dict[str, Any], limb: str) -> list[MotorEntry]:
         )
     else:
         backends = ["socketcan"] * bus_count
-    motor_models = _exact_list(config, "motor_model", motor_count, int)
+    motor_models = _exact_list(config, "motor_model", motor_count, lambda value: value)
     zero_offsets = _exact_list(config, "motor_zero_offset", motor_count, float)
     kp = _exact_list(config, "kp", motor_count, float)
     kd = _exact_list(config, "kd", motor_count, float)
@@ -348,14 +439,21 @@ def limb_motor_entries(config: dict[str, Any], limb: str) -> list[MotorEntry]:
     for bus_index, count in enumerate(motor_nums):
         for local_index in range(count):
             motor_index = offset + local_index
+            model = motor_models[motor_index]
+            if motor_types[bus_index] == "RP":
+                if type(config["motor_id"][motor_index]) is not int:
+                    raise ValueError("RP 电机 ID 需要 1–7 的整数")
+                if type(config.get("master_id_offset", 0)) is not int or master_id_offset != 0:
+                    raise ValueError("RP 电机不使用 master_id_offset，必须设为 0")
+                model = rp_model_index(model)
             entries.append(
-                MotorEntry(
+                entry_class(
                     index=motor_index,
                     motor_id=motor_ids[motor_index],
                     interface_type=interface_types[bus_index],
                     interface=interfaces[bus_index],
                     motor_type=motor_types[bus_index],
-                    motor_model=motor_models[motor_index],
+                    motor_model=int(model),
                     master_id_offset=master_id_offset,
                     zero_offset=zero_offsets[motor_index],
                     kp=kp[motor_index],
@@ -364,9 +462,11 @@ def limb_motor_entries(config: dict[str, Any], limb: str) -> list[MotorEntry]:
                     joint_name=joint_names[motor_index],
                     backend=backends[bus_index],
                     lro_protocol=expectations[motor_index],
+                    **chain_options,
                 )
             )
         offset += count
+    validate_rp_buses(entries)
     return entries
 
 
@@ -421,6 +521,10 @@ def supports_batch_mit(interface_type: str, motor_type: str) -> bool:
 
 def batch_mit_slot(motor_id: int, motor_type: str) -> int:
     motor_type = motor_type.upper()
+    if motor_type == "RP":
+        if type(motor_id) is not int or not 1 <= motor_id <= RP_SLOTS:
+            raise ValueError(f"RP CAN-FD ID 必须为 1–7，收到 {motor_id!r}")
+        return motor_id - 1
     if motor_type == "XYN":
         device_id = int(motor_id) & 0x7F
         if 1 <= device_id <= 7:
@@ -533,7 +637,8 @@ def _leg_close_chain_idx_for_biped(config: dict[str, Any]) -> tuple[int, int]:
 
 
 def limb_joint_to_motor(joint_pos: np.ndarray, config: dict[str, Any], limb: str) -> np.ndarray:
-    limb = canonical_limb(limb)
+    if limb != "motor_chain":
+        limb = canonical_limb(limb)
     entries = limb_motor_entries(config, limb)
     joint_pos = coerce_2d(joint_pos)
     if joint_pos.shape[1] != len(entries):
@@ -555,7 +660,8 @@ def limb_joint_to_motor(joint_pos: np.ndarray, config: dict[str, Any], limb: str
 
 
 def limb_motor_to_joint(motor_pos: np.ndarray, config: dict[str, Any], limb: str) -> np.ndarray:
-    limb = canonical_limb(limb)
+    if limb != "motor_chain":
+        limb = canonical_limb(limb)
     entries = limb_motor_entries(config, limb)
     motor_pos = coerce_2d(motor_pos)
     if motor_pos.shape[1] != len(entries):
@@ -605,8 +711,9 @@ def limb_motor_to_joint(motor_pos: np.ndarray, config: dict[str, Any], limb: str
 
 
 def joint_default_positions(config: dict[str, Any], limb: str) -> np.ndarray:
-    limb = canonical_limb(limb)
-    joint_count = len(limb_joint_names(limb))
+    if limb != "motor_chain":
+        limb = canonical_limb(limb)
+    joint_count = len(_configured_names(config, limb))
     values = config.get("joint_default_angle")
     if values is None:
         return np.zeros(joint_count, dtype=np.float64)
@@ -785,6 +892,24 @@ def compute_hip_roll_grav_torque(
     return torque
 
 
+def check_lro_chain_handles(motors, entries):
+    """Require all selected LRO handles to support addressed MIT before any write."""
+    if len(motors) != len(entries) or not entries:
+        raise ValueError("电机链句柄与所选 ID 不符")
+    seen = set()
+    for motor, entry in zip(motors, entries, strict=True):
+        if (not isinstance(entry, ChainMotorEntry) or entry.scan_only is not False
+                or entry.motor_type != "LRO" or entry.interface_type != "canfd"
+                or entry.interface != entries[0].interface or not 1 <= entry.motor_id <= 7
+                or entry.motor_id in seen):
+            raise ValueError("LRO 电机链只允许已接入的同总线、唯一 ID")
+        seen.add(entry.motor_id)
+        if (not callable(getattr(motor, "motor_mit_cmd", None))
+                or motor.get_motor_id() != entry.motor_id or motor.get_can_name() != entry.interface
+                or motor.get_motor_control_mode() != 1):  # MotorDriver::MIT, SDK returns uint8_t.
+            raise RuntimeError(f"{entry.interface}#{entry.motor_id} 定址 MIT 不可用或句柄不符")
+
+
 def command_mit(
     motors: list[Any],
     entries: list[MotorEntry],
@@ -828,22 +953,37 @@ def command_mit(
     if not math.isfinite(kp_scale) or not math.isfinite(kd_scale):
         raise ValueError("MIT gain scales must be finite")
 
+    validate_rp_buses(entries)
+    if any(isinstance(e, ChainMotorEntry) for e in entries):
+        if not all(isinstance(e, ChainMotorEntry) and e.scan_only is False
+                   and e.motor_type in {"LRO", "RP"} for e in entries):
+            raise ValueError("只读扫描或混合配置禁止发送电机链控制指令")
+        if any(e.motor_type == "LRO" for e in entries):
+            # Never use 0x8080 on a bench: even zero-filled unused slots are
+            # commands for the other drives. Validate the whole set first.
+            check_lro_chain_handles(motors, entries)
+            commands = [
+                (float(pos), float(vel), e.kp * kp_scale, e.kd * kd_scale, float(tau))
+                for e, pos, vel, tau in zip(entries, target, velocity_vec, torque_vec, strict=True)
+            ]
+            if not all(math.isfinite(v) and abs(v) <= _FLOAT32_MAX for cmd in commands for v in cmd):
+                raise ValueError("LRO 定址指令超出单精度范围")
+            for motor, entry, cmd in zip(motors, entries, commands, strict=True):
+                if on_group is not None:
+                    on_group((entry.interface_type, entry.interface, f"LRO#{entry.motor_id}"))
+                if motor.motor_mit_cmd(*cmd) is False:
+                    raise RuntimeError(f"{entry.interface}#{entry.motor_id} 定址 MIT 写入失败")
+            return
     groups: dict[tuple[str, str, str], dict[str, Any]] = {}
     for motor, entry, pos, vel, tau in zip(motors, entries, target, velocity_vec, torque_vec):
         slot = require_batch_mit_entry(entry)
         key = (entry.interface_type.lower(), entry.interface, entry.motor_type.upper())
-        group = groups.setdefault(
-            key,
-            {
-                "motor": motor,
-                "p": [0.0] * 8,
-                "v": [0.0] * 8,
-                "kp": [0.0] * 8,
-                "kd": [0.0] * 8,
-                "t": [0.0] * 8,
-                "slots": set(),
-            },
-        )
+        if key[2] == "RP":
+            validate_rp_command(entry, pos, vel, entry.kp * kp_scale, entry.kd * kd_scale, tau)
+        if key not in groups:
+            size = RP_SLOTS if key[2] == "RP" else 8
+            groups[key] = dict(motor=motor, slots=set(), **{k: [0.0] * size for k in ("p", "v", "kp", "kd", "t")})
+        group = groups[key]
         if slot in group["slots"]:
             raise ValueError(f"duplicate one-to-many MIT slot {slot} on {entry.interface}")
         group["slots"].add(slot)
@@ -856,7 +996,9 @@ def command_mit(
     for key, group in groups.items():
         if on_group is not None:
             on_group(key)
-        group["motor"].motors_mit_cmd(group["p"], group["v"], group["kp"], group["kd"], group["t"])
+        receipt = group["motor"].motors_mit_cmd(group["p"], group["v"], group["kp"], group["kd"], group["t"])
+        if key[2] == "RP" and receipt is False:
+            raise RuntimeError(f"{key[1]} RP 批量指令写入失败")
 
 
 def positive_float(value: str) -> float:

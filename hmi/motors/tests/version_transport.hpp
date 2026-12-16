@@ -9,8 +9,12 @@ public:
     std::vector<canfd_frame> sent;
     bool automatic = false;
     bool accept_checked_tx = true;
+    std::optional<canfd_frame> mit_reply;
     void transmit(const canfd_frame& frame) override {
         sent.push_back(frame);
+        if (mit_reply && frame.can_id == mit_reply->can_id && frame.len == 8 && (frame.data[0] >> 5) == 0) {
+            feed(*mit_reply);
+        }
         if (automatic && frame.len == 2 && frame.data[0] == 0xE0) {
             canfd_frame reply{};
             reply.can_id = frame.can_id;
@@ -26,7 +30,10 @@ public:
             feed(reply);
         }
     }
-    void transmit_checked(const canfd_frame& frame) override { transmit(frame); }
+    void transmit_checked(const canfd_frame& frame) override {
+        if (!accept_checked_tx) throw std::runtime_error("mock checked write failed");
+        transmit(frame);
+    }
     bool try_transmit(const canfd_frame& frame) override {
         if (!accept_checked_tx) return false;
         transmit(frame);
@@ -82,5 +89,27 @@ inline bool version_native_checks() {
     check(motor->version_payload(0x16)[3] == 0x34);
     check(motor->get_feedback_count() == 0);
     check(!motor->request_version(0x04)); // Kt write command never allowed here.
+    // Probe queries must never result in any motion, enable, setup or zero MIT write.
+    bus->sent.clear();
+    for (int i = 0; i < 256; ++i) {
+        if (i != 1 && i != 2 && i != 0x1e) check(!motor->request_lro_probe(i));
+    }
+    check(bus->sent.empty());
+    for (uint8_t code : {1, 2, 0x1e}) {
+        check(motor->request_lro_probe(code));
+        check(bus->sent.size() == 1);
+        const auto& frame = bus->sent.front();
+        check(frame.len == 2 && frame.can_id == 3 && frame.data[0] == 0xE0 && frame.data[1] == code);
+        bus->sent.clear();
+        reply.len = 6; reply.data[1] = code; reply.can_id = 4;
+        bus->feed(reply); check(motor->version_payload(code).empty());
+        reply.can_id = 3; bus->feed(reply); check(motor->version_payload(code).size() == 6);
+        check(motor->get_feedback_count() == 0);
+        bus->accept_checked_tx = false;
+        check(!motor->request_lro_probe(code));
+        check(motor->version_payload(code).empty());
+        bus->feed(reply); check(motor->version_payload(code).empty());
+        bus->accept_checked_tx = true;
+    }
     return true;
 }

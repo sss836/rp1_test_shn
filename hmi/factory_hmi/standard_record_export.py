@@ -1,6 +1,7 @@
 """Read-only standard export, keeping sealed facts and local corrections distinct."""
 import json
 from pathlib import Path
+from .core.streaming_metrics import describe_rp
 from .test_record_csv import catalog, chunks, criteria, row, text
 
 
@@ -58,6 +59,9 @@ def standard_rows(items):
             metrics = [label + '=' + text(joint[key]) + unit for key, label, unit in (
                 ('tracking_rms_rad', '跟踪RMS', 'rad'), ('torque_peak_abs_nm', '峰值力矩', 'N·m'),
                 ('temperature_peak_c', '最高温度', '℃'), ('fault_count', '故障区间', '')) if joint.get(key) is not None]
+            rp = (context.get('rp_measurements') or {}).get(joint.get('joint_name'))
+            if rp is not None:
+                metrics.append(describe_rp(rp))
             if metrics:
                 actual.append(text(joint.get('joint_name')) + '：' + '，'.join(metrics))
         correction = item.get('local_correction') or {}

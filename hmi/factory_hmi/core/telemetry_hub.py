@@ -10,6 +10,8 @@ METRICS = {
  "temperature_c": ("°C", "measured"), "bus_voltage_v": ("V", "optional_bus_measurement"),
  "bus_current_a": ("A", "optional_bus_measurement"), "error_id": ("code", "drive_event"),
  "iq_current_a": ("A", "drive_reported_iq_current"),
+ "motor_current_a": ("A", "rp_reported_motor_current"),
+ "mos_temperature_c": ("°C", "rp_reported_mos_temperature"),
  "estimated_torque_nm": ("N·m", "device_kt_times_iq"),
  "torque_kt_nm_a": ("N·m/A", "device_parameter_0x16"),
  "feedback_age_s": ("s", "host_derived"),
@@ -66,12 +68,15 @@ class TelemetryHub:
    age=max(0.,now-self._frames[-1][0]["received_monotonic_s"]) if self._frames else None
    return dict(schema_version="telemetry-v1",run_id=self.run_id,stream_id=self.stream_id,
     boot_id=self.boot_id,frames=frames,age_s=age,stale=age is None or age>.5,
-    cache_bytes=self._bytes,window_s=self.window_s,first_sequence=self._frames[0][0]["sequence"] if self._frames else None,
+    cache_bytes=self._bytes,window_s=self.window_s,
+    available_s=(self._frames[-1][0]["received_monotonic_s"]-self._frames[0][0]["received_monotonic_s"]) if self._frames else 0.,
+    returned_s=(frames[-1]["received_monotonic_s"]-frames[0]["received_monotonic_s"]) if frames else 0.,
+    first_sequence=self._frames[0][0]["sequence"] if self._frames else None,
     last_sequence=self._sequence,sequence_gap=(self._sequence>after and (
       not frames or frames[0]["sequence"]>after+1 or frames[-1]["sequence"]<self._sequence
       or frames[-1]["sequence"]-frames[0]["sequence"]+1!=len(frames))),
     display_rate_limit_hz=20,source_rate_hz=None,
-    observed_rate_hz=(len(self._frames)-1)/(self._frames[-1][0]["received_monotonic_s"]-self._frames[0][0]["received_monotonic_s"]) if len(self._frames)>1 else None)
+    observed_rate_hz=(len(self._frames)-1)/(self._frames[-1][0]["received_monotonic_s"]-self._frames[0][0]["received_monotonic_s"]) if len(self._frames)>1 and self._frames[-1][0]["received_monotonic_s"]>self._frames[0][0]["received_monotonic_s"] else None)
  def capabilities(self):
   data=self.read(); keys=data["frames"][-1]["values"] if data["frames"] else {}
   return dict(schema_version="telemetry-v1",metrics=[dict(id=k,unit=METRICS[k.rsplit("/",1)[1]][0],source=METRICS[k.rsplit("/",1)[1]][1],available=keys[k] is not None) for k in keys],

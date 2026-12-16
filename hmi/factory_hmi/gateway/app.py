@@ -13,6 +13,7 @@ import shutil
 import sqlite3
 import threading
 from collections.abc import Callable
+from concurrent.futures import Future
 from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Mapping
@@ -48,6 +49,7 @@ from .software_updates import SoftwareUpdates, installation_readiness
 from .motor_firmware import MotorFirmwareDownloads
 from .motor_firmware_resources import MotorFirmwareResourceDownloads
 from .diagnostics import DiagnosticBridge
+from .schemas import ChainAction, RpZeroRequest
 from .schemas import (
     BenchCodeRequest,
     CanConnectRequest,
@@ -69,6 +71,7 @@ from .schemas import (
     PlcStartRequest,
     TrajectoryImportRequest,
     ZeroConfirmRequest,
+    ZeroAssembly,
     ZeroMotorRequest,
     ZeroPrepareRequest,
 )
@@ -112,6 +115,11 @@ class _PlatformCoordinator:
         self._lock = threading.RLock()
         self._uploader: Any | None = None
         self._identity = ""
+        self._session_key = ""
+        self._bench = ""
+        self._published_session = ("", "", "", None)
+        self._options_lock = threading.Lock()
+        self._options_inflight: dict[str, Future] = {}
         self._snapshot_provider = snapshot_provider
         self._on_execution = on_execution
         self._mode = (
@@ -124,27 +132,48 @@ class _PlatformCoordinator:
                 "RP1_FACTORY_PLATFORM_MODE must be legacy or reliability_v1"
             )
 
-    def snapshot(self) -> dict[str, Any]:
-        with self._lock:
-            presence = getattr(self._uploader, "presence", None)
-            return {
-                "operator": self._identity,
-                "uploader_running": self._uploader is not None,
-                "mode": self._mode,
-                "presence": presence.status() if presence else None,
-            }
+    def _publish_session(self, bench=""):
+        self._session_key = secrets.token_hex(16) if self._identity else ""
+        self._bench = bench
+        # Immutable one-step swap. Display/telemetry must not wait for a network
+        # login, analysis, or hashing a large record under the mutation lock.
+        self._published_session = (self._identity, self._session_key, self._bench, self._uploader)
 
-    def submit(self, operation: Callable[[], Any], test_id: str) -> Any:
+    def confirmation(self) -> dict[str, str]:
+        identity, session, bench, _ = self._published_session
+        return {"expected_operator": identity, "expected_session": session, "expected_bench": bench}
+
+    def snapshot(self) -> dict[str, Any]:
+        identity, session, bench, uploader = self._published_session
+        presence = getattr(uploader, "presence", None)
+        delivery = uploader.status() if callable(getattr(uploader, "status", None)) else {}
+        thread = getattr(uploader, "_thread", None)
+        running = delivery.get("running") if delivery else bool(thread and thread.is_alive())
+        return {
+            "operator": identity, "session_key": session, "bench_id": bench,
+            "uploader_running": bool(running),
+            "delivery": delivery,
+            "mode": self._mode,
+            "presence": presence.status() if presence else None,
+        }
+
+    def submit(self, operation: Callable[[], Any], test_id: str, *,
+               confirmation: Mapping[str, str] | None = None, retry: bool = False) -> Any:
         with self._lock:
             if self._mode != "reliability_v1" or not self._identity:
                 raise ValueError("请先登录当前平台再核实归档测试数据。")
             existing = self.outbox.get_by_test_id(test_id)
             if existing and existing.submission_owner and existing.submission_owner != self._identity:
                 raise ValueError("此记录已绑定其他提交账号，请使用原账号处理。")
+            if retry:
+                if not existing or existing.submission_owner != self._identity:
+                    raise ValueError("归档尚未绑定当前账号，请先核实记录。")
+            elif not self._session_key or not confirmation or not confirmation.get("record_version") or any(
+                confirmation.get(key) != value for key, value in self.confirmation().items()
+            ):
+                raise ValueError("提交账号、会话或台架已变化，请重新打开核实窗口。")
+            # Service binds owner, frozen payload and queue row in one transaction.
             result = operation()
-            if isinstance(result, dict) and result.get("execution_uuid"):
-                self.outbox.update(result["execution_uuid"], submission_owner=self._identity)
-                result = self.outbox.get(result["execution_uuid"]).to_dict()
             self.wake()
             return result
 
@@ -157,15 +186,43 @@ class _PlatformCoordinator:
     def samples(self) -> dict[str, Any]:
         from factory_hmi.sync.uploader import PlatformError
         with self._lock:
-            uploader, identity = self._uploader, self._identity
+            uploader, identity, session = self._uploader, self._identity, self._session_key
         if self._mode != "reliability_v1" or uploader is None or not identity:
             return {"online": False, "samples": []}
         try:
-            return {"online": True, "samples": uploader.sample_options()}
+            samples = uploader.sample_options()
+            if session != self._session_key:
+                return {"online": False, "samples": []}
+            return {"online": True, "samples": samples}
         except (PlatformError, TimeoutError, OSError) as exc:
             return {"online": False, "samples": [], "error": str(exc)}
 
     def options(self) -> dict[str, Any]:
+        # One in-flight catalog per authenticated session. A complete catalog
+        # contains all samples; desktop re-filters using the *current* SN.
+        # No completed response is cached or reused across account switches.
+        actor, key, _, uploader = self._published_session
+        if not key or not actor:
+            return self._load_options(None)
+        with self._options_lock:
+            pending = self._options_inflight.get(key)
+            if pending is None:
+                pending = self._options_inflight[key] = Future()
+                leader = True
+            else:
+                leader = False
+        if leader:
+            try:
+                pending.set_result(self._load_options(uploader))
+            except Exception as exc:
+                pending.set_exception(exc)
+            finally:
+                with self._options_lock:
+                    self._options_inflight.pop(key, None)
+        result = pending.result(timeout=60)
+        return result if key == self._published_session[1] else self._load_options(None)
+
+    def _load_options(self, uploader) -> dict[str, Any]:
         from factory_hmi.sync.reliability_platform import load_test_profiles
         from factory_hmi.sync.uploader import PlatformError
 
@@ -177,10 +234,7 @@ class _PlatformCoordinator:
         case_error = ""
         case_catalog_available = False
         stations: list[dict[str, Any]] = []
-        with self._lock:
-            uploader = self._uploader
-            identity = self._identity
-        if uploader is not None and identity:
+        if uploader is not None:
             try:
                 cases = uploader.case_options()
                 case_catalog_available = True
@@ -189,7 +243,7 @@ class _PlatformCoordinator:
             try:
                 live = uploader.context_profiles()
                 stations = uploader.station_options()
-            except PlatformError as exc:
+            except (PlatformError, TimeoutError, OSError) as exc:
                 context_error = str(exc)
         live_keys = {str(item.get("key") or "") for item in live}
         profiles = live + [
@@ -225,17 +279,29 @@ class _PlatformCoordinator:
                         snapshot_provider=self._snapshot_provider,
                         on_execution=self._on_execution,
                     )
+                bench = (request.station_id or "").strip().upper()
+                if bench and not re.fullmatch(r"[A-Z0-9][A-Z0-9._-]{0,63}", bench):
+                    raise ValueError("台架编号不合法，请使用 1 至 64 位字母、数字、点、横线或下划线。")
                 self._identity = ""
-                grant = self._uploader.authenticate(
-                    request.username,
-                    request.password,
-                )
+                self._publish_session()
+                presence = getattr(self._uploader, "presence", None)
+                if presence is not None:
+                    self._uploader.requested_bench = bench
+                try:
+                    grant = self._uploader.authenticate(request.username, request.password)
+                finally:
+                    if presence is not None:
+                        self._uploader.requested_bench = ""
+                        presence.pending_bench = ""
                 self._uploader.start()
                 self._identity = str((grant.get("user") or {}).get("username") or request.username).strip()
+                self._publish_session(bench or (presence.current_bench() if presence is not None else ""))
                 self._uploader.wake()
+                operator, session, station, _ = self._published_session
             return {
-                "operator": self._identity,
-                "station_id": request.station_id or "",
+                "operator": operator,
+                "session_key": session,
+                "station_id": station,
                 "status": "connected",
                 "mode": self._mode,
                 "expires_at": grant.get("expires_at", ""),
@@ -295,6 +361,7 @@ class _PlatformCoordinator:
             )
             self._uploader.start()
             self._identity = request.username.strip()
+            self._publish_session(station_id)
             self._uploader.wake()
         return {
             "operator": self._identity,
@@ -306,9 +373,10 @@ class _PlatformCoordinator:
 
     def logout(self) -> dict[str, Any]:
         with self._lock:
+            self._identity = ""
+            self._publish_session()
             if self._uploader is not None:
                 self._uploader.clear_credentials()
-            self._identity = ""
         return {"operator": "", "status": "logged_out"}
 
     def wake(self) -> None:
@@ -322,6 +390,7 @@ class _PlatformCoordinator:
             uploader = self._uploader
             self._uploader = None
             self._identity = ""
+            self._publish_session()
         if uploader is not None:
             uploader.stop()
             uploader.clear_credentials()
@@ -527,7 +596,9 @@ class GatewayRuntime:
             value["connected"] = bool(station.get("motors_discovered", station.get("backend_connected", False)))
         value["lease"] = self.lease_snapshot()
         platform = self._platform.snapshot()
-        if platform["uploader_running"]:
+        # reliability_v1 publishes telemetry independently. Its no-op set_presence
+        # used to reacquire the account lock from the display thread.
+        if platform["uploader_running"] and platform.get("mode") != "reliability_v1":
             state = str(value.get("state") or "idle")
             platform_state = state
             if platform_state not in {"running", "paused", "fault", "completed"}:
@@ -575,9 +646,10 @@ class GatewayRuntime:
         verified_status: str = "",
         operator_summary: str = "",
         review: dict[str, Any] | None = None,
+        confirmation: Mapping[str, str] | None = None,
     ) -> Any:
         if retry:
-            return self._platform.submit(lambda: self._invoke(("retry_submission",), test_id), test_id)
+            return self._platform.submit(lambda: self._invoke(("retry_submission",), test_id), test_id, retry=True)
         return self._platform.submit(
             lambda: self._invoke(
                 ("submit_execution",),
@@ -586,8 +658,10 @@ class GatewayRuntime:
                 verified_status,
                 operator_summary,
                 review,
+                submission_owner=self._platform._identity,
+                record_version=(confirmation or {}).get("record_version", ""),
             ),
-            test_id,
+            test_id, confirmation=confirmation,
         )
 
     def rebuild_execution(self, test_id: str, reason: str) -> Any:
@@ -605,6 +679,14 @@ class GatewayRuntime:
                                 expected_revision=body.expected_revision, request_id=body.request_id)
 
     def configure(self, request: ConfigureRequest) -> Any:
+        if request.chain is not None:
+            if self.quick is not None:
+                self.quick.invalidate()
+            return self._invoke(
+                ("configure",), config_path="motor_chain", limb=request.limb,
+                backend=request.backend, bus_bindings=[request.bus_bindings[0].model_dump()],
+                chain=request.chain.model_dump(),
+            )
         if self.quick is not None:
             self.quick.invalidate()
         config_path = self._allowed_config_path(request.config_path)
@@ -703,7 +785,7 @@ class GatewayRuntime:
         )
 
     def config_profiles(self) -> list[dict[str, Any]]:
-        from factory_hmi.core.config import DEFAULT_CONFIG_PATHS
+        from factory_hmi.core.config import CONFIG_FILENAMES, RP_ARM_ALIASES, station_filename
 
         configured = os.environ.get(
             "RP1_FACTORY_ALLOWED_CONFIG_ROOT",
@@ -720,8 +802,11 @@ class GatewayRuntime:
         )
         roots = (*configured_roots, self.config_root)
         limb_by_path: dict[Path, list[str]] = {}
-        for limb, path in DEFAULT_CONFIG_PATHS.items():
-            limb_by_path.setdefault(path.resolve(), []).append(limb)
+        for root in configured_roots:
+            for limb in (*CONFIG_FILENAMES, "lower_body"):
+                for family in (("LRO",) if limb in RP_ARM_ALIASES else ("LRO", "RP")):
+                    path = root / station_filename(limb, family)
+                    limb_by_path.setdefault(path.resolve(), []).append(limb)
         result: list[dict[str, Any]] = []
         for root in roots:
             if not root.is_dir():
@@ -2199,6 +2284,32 @@ def create_app(
         return mutate(request, x_rp1_client_id, x_rp1_operator_token,
             lambda runtime: quick_for(runtime, owner).abort(), preempt_motion=True)
 
+    @app.post("/api/v1/zero/rp")
+    def rp_zero(
+        body: RpZeroRequest, request: Request,
+        x_rp1_client_id: str | None = Header(default=None),
+        x_rp1_operator_token: str | None = Header(default=None),
+    ):
+        return mutate(
+            request, x_rp1_client_id, x_rp1_operator_token,
+            lambda runtime: runtime._invoke(("rp_zero",), body.model_dump()),
+            require_active_lease=True, action_receipt_only=True, motion_command=True,
+        )
+
+    @app.post("/api/v1/motor-chain")
+    def motor_chain(
+        body: ChainAction, request: Request,
+        x_rp1_client_id: str | None = Header(default=None),
+        x_rp1_operator_token: str | None = Header(default=None),
+    ):
+        return mutate(
+            request, x_rp1_client_id, x_rp1_operator_token,
+            lambda runtime: runtime._invoke(("chain_action",), body.action, body.revision,
+                                            body.model_dump(exclude={"action", "revision"})),
+            require_active_lease=True, action_receipt_only=body.action == "scan",
+            motion_command=body.action != "scan",
+        )
+
     @app.post("/api/v1/configure")
     def configure(
         body: ConfigureRequest,
@@ -2294,7 +2405,19 @@ def create_app(
     simple_route("/api/v1/playback/reset", ("reset", "reset_to_default"))
     simple_route("/api/v1/playback/disable", ("disable", "emergency_disable"), preempt_motion=True)
     simple_route("/api/v1/manual/stop", ("manual_stop",))
-    simple_route("/api/v1/zero/all", ("zero_all_motors",))
+    @app.post("/api/v1/zero/all")
+    def zero_all_motors(
+        request: Request, body: ZeroAssembly | None = None,
+        x_rp1_client_id: str | None = Header(default=None),
+        x_rp1_operator_token: str | None = Header(default=None),
+    ):
+        context = {"assembly": body.model_dump()} if body else {}
+        return mutate(
+            request, x_rp1_client_id, x_rp1_operator_token,
+            lambda runtime: runtime._invoke(("zero_all_motors",), **context),
+            require_active_lease=bool(context), motion_command=True,
+        )
+
     simple_route("/api/v1/zero/read", ("zero_read",))
     simple_route("/api/v1/zero/skip", ("zero_skip",))
     simple_route("/api/v1/zero/abort", ("zero_abort",))
@@ -2590,7 +2713,15 @@ def create_app(
         path = hub.data_root / "bench-code"
         path.parent.mkdir(parents=True, exist_ok=True)
         code = body.bench_code.strip().upper()
-        path.write_text(code + "\n", encoding="utf-8")
+        with hub._platform._lock:
+            if hub._platform._identity and hub._platform._bench != code:
+                raise HTTPException(409, "台架与登录会话绑定，请重新登录验证新台架。")
+            tmp = path.with_name(".bench-" + secrets.token_hex(8))
+            try:
+                tmp.write_text(code + "\n", encoding="utf-8")
+                os.replace(tmp, path)
+            finally:
+                tmp.unlink(missing_ok=True)
         return {"ok": True, "bench_code": code}
 
     def cancel_account_maintenance():
@@ -2680,7 +2811,7 @@ def create_app(
         start_at: str = "",
         end_at: str = "",
         sn: str = Query(default="", max_length=200),
-        data_domain: str = "",
+        data_domain: str = Query(default="", pattern=r"^(?:RESEARCH|FACTORY|UNCLASSIFIED)?$"),
         bench: str = Query(default="", max_length=64),
         x_rp1_client_id: str | None = Header(default=None),
         x_rp1_operator_token: str | None = Header(default=None),
@@ -2688,15 +2819,20 @@ def create_app(
         require_token(x_rp1_operator_token)
         runtime = hub.session(owner_id(request, x_rp1_client_id))
         try:
-            return runtime._invoke(("execution_history_page",), limit, offset=offset,
+            result = runtime._invoke(("execution_history_page",), limit, offset=offset,
                                    start_at=start_at, end_at=end_at, sn=sn, data_domain=data_domain, bench=bench)
+            identity = runtime._platform.confirmation()["expected_operator"]
+            for item in result.get("items", []):
+                owner = item.pop("_submission_owner", "")
+                item["waiting_for_owner"] = bool(owner and owner != identity)
+            return result
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @app.get("/api/v1/executions/export.csv")
     def export_execution_history(
         request: Request, start_at: str = "", end_at: str = "", sn: str = Query(default="", max_length=200),
-        data_domain: str = "", bench: str = Query(default="", max_length=64),
+        data_domain: str = Query(default="", pattern=r"^(?:RESEARCH|FACTORY|UNCLASSIFIED)?$"), bench: str = Query(default="", max_length=64),
         x_rp1_client_id: str | None = Header(default=None),
         x_rp1_operator_token: str | None = Header(default=None),
     ) -> StreamingResponse:
@@ -2758,7 +2894,9 @@ def create_app(
         require_token(x_rp1_operator_token)
         runtime = hub.session(owner_id(request, x_rp1_client_id))
         try:
-            return runtime._invoke(("execution_summary",), test_id)
+            summary = runtime._invoke(("execution_summary",), test_id)
+            return {**summary, "confirmation": {**runtime._platform.confirmation(),
+                "record_version": (summary.get("review_context") or {}).get("record_version", "")}}
         except (ValueError, RuntimeError, FileNotFoundError) as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -2870,6 +3008,8 @@ def create_app(
         try:
             result = runtime.submit_execution(
                 body.test_id,
+                confirmation={key: getattr(body, key) for key in
+                              ("expected_operator", "expected_session", "expected_bench", "record_version")},
                 reason=body.reason,
                 verified_status=body.verified_status,
                 operator_summary=body.operator_summary,
@@ -3004,9 +3144,10 @@ def create_app(
             x_rp1_client_id,
             x_rp1_operator_token,
             lambda runtime: runtime._invoke(
-                ("zero_motor",),
-                body.motor_index,
+                ("zero_motor",), body.motor_index,
+                **({"assembly": body.assembly.model_dump()} if body.assembly else {}),
             ),
+            require_active_lease=bool(body.assembly), motion_command=True,
         )
 
     @app.post("/api/v1/zero/confirm")

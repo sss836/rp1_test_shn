@@ -28,7 +28,7 @@ from factory_hmi.core.backend import MotorProtocolPending
 logger = logging.getLogger(__name__)
 
 _CONTROL = frozenset({
-    "configure", "clear_configuration", "can_connect", "can_disconnect", "can_recover",
+    "configure", "rp_zero", "chain_action", "clear_configuration", "can_connect", "can_disconnect", "can_recover",
     "connect", "discover_motors", "enable_motors", "disable_motors", "disconnect",
     "request_motor_version_refresh",
     "import_trajectory", "arm", "start", "pause", "resume", "finish", "stop", "disable",
@@ -288,9 +288,13 @@ def _run_station(channels, ready, data_root, report_root, outbox_path, lease_tim
                         previous = set(can_claims)
                         if previous and any(row["up"] for row in service.can_status()["interfaces"]):
                             raise LeaseConflict("重新配置前须确认当前 CAN 接口全部断开")
-                        config = load_station_config(kwargs["limb"], Path(kwargs["config_path"]),
-                                                     bus_bindings=kwargs.get("bus_bindings"),
-                                                     motor_overrides=kwargs.get("motor_overrides"))
+                        if kwargs.get("chain") is not None:
+                            from factory_hmi.core.chain_session import scan_config
+                            config = scan_config(kwargs["backend"], kwargs["bus_bindings"], kwargs["chain"])
+                        else:
+                            config = load_station_config(kwargs["limb"], Path(kwargs["config_path"]),
+                                                         bus_bindings=kwargs.get("bus_bindings"),
+                                                         motor_overrides=kwargs.get("motor_overrides"))
                         wanted = reserve_can(kwargs["backend"], (entry.interface for entry in config.entries
                                              if "can" in entry.interface_type.lower()))
                         try:
@@ -300,7 +304,7 @@ def _run_station(channels, ready, data_root, report_root, outbox_path, lease_tim
                             raise
                         release_can(wanted)
                         return result
-                    if name in {"can_connect", "can_recover", "connect", "discover_motors", "enable_motors",
+                    if name in {"rp_zero", "zero_motor", "zero_all_motors", "chain_action", "can_connect", "can_recover", "connect", "discover_motors", "enable_motors",
                                 "can_disconnect", "clear_configuration",
                                 "request_motor_version_refresh"} and service._can_interfaces:
                         reserve_can(service._backend_name, service._can_interfaces)

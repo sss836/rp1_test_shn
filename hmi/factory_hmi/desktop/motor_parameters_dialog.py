@@ -21,11 +21,12 @@ REFERENCE_ITEM_STATES={'read':'已记录实测值','reference_match':'与参考�
 REFERENCE_JOB_STATES={'reference_checked':'只读检查结束','reference_checked_with_findings':'只读检查结束，有差异或未核验项'}
 
 class MotorParametersDialog(QDialog):
-    def __init__(self,client,run_rest,identity,parent=None,*,selected_motor=None):
+    def __init__(self,client,run_rest,identity,parent=None,*,selected_motor=None,start_local=False):
         super().__init__(parent)
         self.client,self.run_rest,self.identity=client,run_rest,identity
         self.account=identity();self.pending=False;self.preview_value=None;self.job={};self.prompted=set()
         self.rows=[];self.selected_motor=selected_motor;self.configuration_sha256=None
+        self._start_local = start_local
         self.reference_dialog=None
         self.target_editor=None
         self._closed=False;self._request_label='';self._read_revision=None;self._selection_revision=0
@@ -57,7 +58,7 @@ class MotorParametersDialog(QDialog):
         self.source=QComboBox(self)
         self.source.addItem('本机','local')
         self.source.addItem('测试平台','platform')
-        self.source.setCurrentIndex(1 if self.account else 0)
+        self.source.setCurrentIndex(1 if self.account and not start_local else 0)
         toolbar.addWidget(QLabel('模板来源',self))
         toolbar.addWidget(self.source)
         self.reload_button=QPushButton('刷新目标',self)
@@ -412,6 +413,9 @@ class MotorParametersDialog(QDialog):
         selected={motor_target_key(self.rows[i]) for i in self._selected()} if self.rows else None
         if selected is None and self.selected_motor is not None:
             selected={self.selected_motor}
+        elif selected is None and self._start_local:
+            # A scan may return unrelated IDs. Never preselect the entire chain.
+            selected=set()
         def received(value):
             self.rows=value['targets']
             self.configuration_sha256=value.get('configuration_sha256')

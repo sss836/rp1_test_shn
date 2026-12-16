@@ -18,6 +18,7 @@ from ._legacy import (
     limb_motor_to_joint,
 )
 from .backend import MotorBackend
+from .chain_config import CHAIN_LIMB, CHAIN_MIN_SPEED_DEG_S
 
 
 class ManualControlError(RuntimeError):
@@ -39,10 +40,21 @@ def _sign_scales(config: StationConfig) -> tuple[np.ndarray, np.ndarray]:
     return active_signs / raw_signs, raw_signs / active_signs
 
 
+def _chain_positions(config: StationConfig, values) -> np.ndarray:
+    # The driver already applied zero_offset. For independent motors the
+    # configured direction is its own inverse, without a linkage transform.
+    positions = np.asarray(values, dtype=np.float64).reshape(-1)
+    if positions.size != len(config.entries) or not np.isfinite(positions).all():
+        raise ManualControlError("独立电机反馈或目标长度不匹配，或包含无效位置")
+    return positions * np.asarray([entry.sign for entry in config.entries])
+
+
 def motor_positions_to_joint(
     config: StationConfig,
     motor_position: np.ndarray | list[float],
 ) -> np.ndarray:
+    if config.limb == CHAIN_LIMB:
+        return _chain_positions(config, motor_position)
     _, to_raw_sign = _sign_scales(config)
     raw_motor = np.asarray(motor_position, dtype=np.float64) * to_raw_sign
     return np.asarray(
@@ -59,6 +71,8 @@ def joint_positions_to_motor(
     config: StationConfig,
     joint_position: np.ndarray | list[float],
 ) -> np.ndarray:
+    if config.limb == CHAIN_LIMB:
+        return _chain_positions(config, joint_position)
     to_active_sign, _ = _sign_scales(config)
     raw_motor = np.asarray(
         limb_joint_to_motor(
@@ -103,6 +117,11 @@ class ManualControlSession:
         self.config = config
         self.on_fault = on_fault
         self._count = len(config.entries)
+        if config.limb == CHAIN_LIMB:
+            if config.raw.get("chain_scan_only") is not False:
+                raise ManualControlError("探测模式只读，请先确认电机链配置")
+            if tuple(backend.entries) != config.entries:
+                raise ManualControlError("独立电机配置与驱动顺序不一致")
         motor_position = np.asarray(
             initial_motor_position, dtype=np.float64
         ).reshape(-1)
@@ -116,6 +135,8 @@ class ManualControlSession:
             )
 
         initial_joint = self.motor_to_joint(motor_position)
+        if config.limb == CHAIN_LIMB:
+            self._validate_target(initial_joint, math.radians(CHAIN_MIN_SPEED_DEG_S))
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -228,6 +249,8 @@ class ManualControlSession:
         return command
 
     def _validate_target(self, joint_target: np.ndarray, speed: float) -> None:
+        if self.config.limb == CHAIN_LIMB and speed < math.radians(CHAIN_MIN_SPEED_DEG_S):
+            raise ManualControlError("独立电机速度不得低于 0.1°/s")
         limits = self.config.safety_limits
         joint_min = _limit_vector(limits.joint_min_rad, self._count, "joint_min_rad")
         joint_max = _limit_vector(limits.joint_max_rad, self._count, "joint_max_rad")
@@ -274,17 +297,26 @@ class ManualControlSession:
         next_tick = time.monotonic()
         last_sample_at = float("-inf")
         samples: list[MotorSample] = []
+        independent = self.config.limb == CHAIN_LIMB
         try:
             while not self._stop_event.is_set():
                 now = time.monotonic()
                 with self._lock:
                     joint_command = self._command_at(now)
                     self._joint_command = joint_command.copy()
-                self.backend.command_mit(self.joint_to_motor(joint_command))
+                if not independent:
+                    self.backend.command_mit(self.joint_to_motor(joint_command))
                 if now - last_sample_at >= 0.05:
                     samples = self.backend.read_samples()
+                    if independent:
+                        if len(samples) != self._count or any(
+                            (sample.bus, sample.motor_id, sample.index)
+                            != (entry.interface, entry.motor_id, entry.index)
+                            for sample, entry in zip(samples, self.config.entries)
+                        ):
+                            raise ManualControlError("独立电机反馈不全或顺序错位")
                     for sample in samples:
-                        issue = sample.feedback_issue(2.0)
+                        issue = sample.feedback_issue(2.0, time.monotonic()) if independent else sample.feedback_issue(2.0)
                         if issue:
                             raise ManualControlError(f"manual feedback: {sample.bus}#{sample.motor_id} {issue}")
                         if sample.error_id:
@@ -300,6 +332,10 @@ class ManualControlSession:
                         self._last_samples = list(samples)
                         self._joint_feedback = feedback
                     last_sample_at = now
+                # An independent bench has no limb identity to disambiguate a
+                # missing/reordered reply. Check even the first batch before MIT.
+                if independent and not self._stop_event.is_set():
+                    self.backend.command_mit(self.joint_to_motor(joint_command))
                 next_tick += period
                 delay = next_tick - time.monotonic()
                 if delay > 0.0:

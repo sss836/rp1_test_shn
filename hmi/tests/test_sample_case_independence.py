@@ -117,6 +117,7 @@ def test_optional_plan_failure_does_not_hide_independent_case_catalog():
         coordinator = _PlatformCoordinator(Mock())
         coordinator._identity = 'qa'
         coordinator._uploader = Mock()
+        coordinator._publish_session("RD-01")
         coordinator._uploader.case_options.return_value = [{'code': 'REL-ARM-002'}]
         coordinator._uploader.context_profiles.side_effect = PlatformError('plan unavailable')
         result = coordinator.options()
@@ -125,7 +126,8 @@ def test_optional_plan_failure_does_not_hide_independent_case_catalog():
 
 
 def test_actual_service_records_real_sample_and_selected_case_without_formal_context(armed):
-    p = payload(armed, 'independent-arm003')
+    # A short synthetic run must not request the 168-hour open-ended storage budget.
+    p = payload(armed, 'independent-arm003', duration_hours=0.01)
     p.update(test_case_id='REL-ARM-002', robot_id='RP1.3-ARM-003', bench_id='RD-01',
              test_case_version='CSV-20260918', recording_scope='local', data_domain='RESEARCH')
     armed.start(**p)

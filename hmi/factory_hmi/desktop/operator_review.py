@@ -53,15 +53,40 @@ def _number(value: object, digits: int = 2) -> str:
     return f"{number:.{digits}f}"
 
 
+def quality_lines(summary):
+    from factory_hmi.core.factory_quality import quality_status_label, format_quality_value
+    quality = summary.get("factory_quality") or {}
+    context = summary.get("review_context") or {}
+    lines = []
+    if context.get("machine_status"):
+        lines.append("设备结束状态 · " + str(context["machine_status"]))
+    if quality:
+        profile = quality.get("profile") or {}
+        status = quality_status_label(str(quality.get("status")), profile.get("basis_kind"))
+        lines.append(f"工厂质量筛查 · {status} · {profile.get('label') or '未匹配'} · {quality.get('schema_version') or '判据版本未记录'}")
+        lines.append(str(quality.get("reason") or "质量筛查与常规自动判定分别展示，不替代审批。"))
+        for check in quality.get("execution_checks") or []:
+            if check.get("passed") is False:
+                lines.append(f"前提未满足 · {check.get('label')}")
+        for metric in quality.get("metrics") or []:
+            for check in metric.get("checks") or []:
+                if check.get("passed") is False:
+                    unit = check.get("unit") or ""
+                    lines.append(f"{metric.get('motor_label') or metric.get('joint_name')} · {check.get('label')} "
+                        f"{format_quality_value(check.get('value'), unit)} · 上限 {format_quality_value(check.get('limit'), unit)}")
+    return lines
+
+
 def measured_lines(summary: Mapping[str, object] | None) -> str:
     """Read-only lines for the verification dialog."""
     if not isinstance(summary, Mapping):
         return "本机没有可读取的关节汇总，不能提交。请检查原始封存报告；追加分析不能替换基线，采集事实不能手工补写。"
     if not summary.get("joint_metrics"):
-        return "核实与上传版本：原始封存基线 baseline-v1；追加分析仅供本地查看。" + _analysis_verdict_lines(summary) + "本机未识别关节参数，采集事实仍只读；核实归档后由中央分析可识别参数。"
+        return "\n".join(quality_lines(summary) + ["核实与上传版本：原始封存基线 baseline-v1；追加分析仅供本地查看。" + _analysis_verdict_lines(summary) + "本机未识别关节参数，采集事实仍只读；核实归档后由中央分析可识别参数。"])
     timing = summary.get("timing") if isinstance(summary.get("timing"), Mapping) else {}
     quality = summary.get("quality") if isinstance(summary.get("quality"), Mapping) else {}
     lines = [
+        *quality_lines(summary),
         "核实与上传版本：原始封存基线 baseline-v1；追加分析仅供本地查看。",
         _analysis_verdict_lines(summary),
         f"已运行 {_number(timing.get('active_seconds'), 1)} 秒",
@@ -151,6 +176,9 @@ def review_package(
         raise ValueError("请选择平台有效工位") from exc
     automatic_verdict = automatic_status(summary)
     discrepancy = discrepancy_reason.strip()
+    factory_failed = (summary.get("factory_quality") or {}).get("status") == "failed"
+    if factory_failed and outcome == "成功" and not discrepancy:
+        raise ValueError("工厂质量筛查不通过，人工填写成功时必须说明差异原因")
     if automatic_verdict != _OUTCOMES[outcome] and not discrepancy:
         raise ValueError("人工结论与自动判定不一致，必须填写差异原因")
     if len(discrepancy) > 300:

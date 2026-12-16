@@ -122,6 +122,7 @@ def test_normal_finalization_publishes_named_folder_and_persistent_ledger(servic
         "ended_at": "2026-10-28T01:00:01Z", "progress": {"active_seconds": 1, "completed_cycles": 1, "outcome": "duration_complete"}}})
     service._finalize_after_run(controller, source, {"test_id": "TEST-DONE", "sample_id": "00012345678901234567890",
         "started_at": "2026-10-28T01:00:00Z", "recording_scope": "local", "test_case_id": "OTHER"})
+    service.wait_for_reports(timeout=10)
     assert "TEST-DONE" not in service._report_errors
     folder = service.report_manager.executions_root / "TEST-DONE"
     assert (folder / "manifest.json").is_file()

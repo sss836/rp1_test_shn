@@ -1,0 +1,20 @@
+# RP1 24 轴 · left_short_leg · 台架预设，不是实机标定值。
+# 逐关节 Kp/Kd 来自 roboparty_inference 49c7872c · rp1_24dof/configs/default.yaml
+# 型号按 24 轴推定：0=RP_6562，1=RP_8462（RMM8463），2=RP_10062。
+# 零偏 0 和方向 +1 是初始值。真机应用前逐轴核对型号、ID、标定值及工装。
+# 顺序：左髋侧摆 / 左髋旋转 / 左膝 / 左踝联动 A / 左踝联动 B
+motor_id: [3, 4, 5, 6, 7]
+motor_interface_type: [canfd]
+motor_interface: [can0]
+motor_num: [5]
+motor_type: [RP]
+motor_model: [2, 1, 2, 0, 0]
+motor_zero_offset: [0.0, 0.0, 0.0, 0.0, 0.0]
+kp: [120.0, 35.0, 120.0, 25.0, 25.0]
+kd: [7.5, 2.5, 7.5, 1.5, 1.5]
+motor_sign: [1, 1, 1, 1, 1]
+close_chain_motor_idx: [3, 4]
+joint_default_angle: [0.0, 0.0, -0.3, -0.2, 0.0]
+posture_weights: [0.01, 0.01, 0.005, 0.015, 0.05]
+master_id_offset: 0
+rp1_station_limb: left_short_leg

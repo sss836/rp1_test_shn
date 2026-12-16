@@ -112,6 +112,10 @@ def test_local_quick_evidence_keeps_raw_summary_and_actual_terminal_state(servic
         "duration_s": pytest.approx(duration_s), "loop": True, "cycles": 0, "speed": 1.0,
         "completion_mode": "configured", "parking_pose_confirmed": False, "power_source": "external",
     }
+    local = service.execution_summary(test_id)["local_observations"]
+    assert local["quality"]["observations"] == context["observation_quality"]["observations"] > 0
+    assert bool(local["fault"]) == (outcome == "fault")
+    assert "采样质量" in service.report_manager.report_path(test_id).read_text()
     assert context["outcome"] == outcome
     assert context["motion_completion"]["phase"] == phase
     assert context["motion_completion"]["safe_disabled"] is False

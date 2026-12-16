@@ -90,6 +90,8 @@ inline bool lro_native_command_checks() {
     v103.motor_mit_cmd(1.25f, 10.0f, 20.0f, 2.0f, 5.0f);
     const auto legacy_mit = bus->sent[0];
     const auto v103_mit = bus->sent[1];
+    lro_check(bus->sent.size() == 2 && legacy_mit.can_id == 1 && legacy_mit.len == 8 &&
+              v103_mit.can_id == 2 && v103_mit.len == 8, "single-motor MIT affected other addresses");
     // MIT velocity occupies bits 23..12 (data[5] and data[6] high nibble).
     const auto mit_speed = [](const canfd_frame& frame) { return (frame.data[5] << 4) | (frame.data[6] >> 4); };
     const auto mit_torque = [](const canfd_frame& frame) { return ((frame.data[6] & 0x0F) << 8) | frame.data[7]; };
@@ -142,6 +144,39 @@ inline bool lro_native_command_checks() {
 }
 
 inline bool lro_native_zero_checks() {
+    {
+        auto legacy_bus = std::make_shared<VersionTestTransport>();
+        LroMotorDriver legacy(3, "canfd", "offline-zero-checked", LRO_6562, 0., legacy_bus);
+        legacy.set_motor_control_mode(MotorDriver::MIT);
+        auto origin = lro_feedback(3, 0x20, 8);
+        origin.data[1] = 0x80;
+        origin.data[2] = 0;
+        legacy_bus->feed(origin);
+        legacy_bus->accept_checked_tx = false;
+        bool failed = false;
+        try {
+            legacy.set_motor_zero();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        lro_check(failed && legacy_bus->sent.empty(), "legacy zero ignored a rejected host write");
+        legacy_bus->accept_checked_tx = true;
+        lro_check(!legacy.set_motor_zero(), "legacy zero accepted a cached position");
+        legacy_bus->mit_reply = origin;
+        legacy_bus->mit_reply->data[0] = 0x24;
+        lro_check(!legacy.set_motor_zero(), "legacy zero accepted a faulted reply");
+        legacy_bus->mit_reply = origin;
+        lro_check(legacy.set_motor_zero(), "legacy zero rejected fresh origin feedback");
+
+        auto offset_bus = std::make_shared<VersionTestTransport>();
+        LroMotorDriver offset(3, "canfd", "offline-zero-offset", LRO_6562, 0.25, offset_bus);
+        offset.set_motor_control_mode(MotorDriver::MIT);
+        offset_bus->mit_reply = origin;
+        lro_check(offset.set_motor_zero(), "legacy zero checked the host offset instead of raw position");
+        offset_bus->mit_reply->data[1] = 0x7D;  // Raw position near -0.25, displayed near zero.
+        offset_bus->mit_reply->data[2] = 0x70;
+        lro_check(!offset.set_motor_zero(), "legacy zero accepted an offset-cancelled nonzero position");
+    }
     auto bus = std::make_shared<VersionTestTransport>();
     LroMotorDriver motor(2, "canfd", "offline-profiles-zero", LRO_6562, 0., bus);
     lro_check(motor.set_lro_protocol_profile("v1.03"), "V1.03 zero setup failed");

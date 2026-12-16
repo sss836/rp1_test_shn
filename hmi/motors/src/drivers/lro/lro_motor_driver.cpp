@@ -3,6 +3,7 @@
 // Copyright (C) 2026 Luo1imasi
 
 #include "lro_motor_driver.hpp"
+#include <cmath>
 
 namespace {
 constexpr LRO_Limit_Param legacy_limits[LRO_Num_Of_Motor] = {
@@ -169,21 +170,28 @@ bool LroMotorDriver::set_motor_zero() {
         if (protocol_profile_ == ProtocolProfile::V103) return false;
         profile_frozen_ = true;
     }
-    // send set zero command
-    canfd_->transmit(zero_request_frame());
+    // A failed host write must not be reported as a successful zero, even
+    // when the motor was already stationary at (or near) the origin.
+    canfd_->transmit_checked(zero_request_frame());
     response_count_++;
     Timer::sleep_for(setup_sleep_time);
+    const auto baseline = feedback_count_.load();
+    const auto requested = std::chrono::steady_clock::now();
     LroMotorDriver::refresh_motor_status();
     Timer::sleep_for(setup_sleep_time);
-    logger_->info("motor_id: {0}\tposition: {1}", motor_id_, get_motor_pos());
-    LroMotorDriver::unlock_motor();
-    if (get_motor_pos() > judgment_accuracy_threshold || get_motor_pos() < -judgment_accuracy_threshold) {
-        logger_->warn("set zero error");
-        return false;
-    } else {
-        logger_->info("set zero success");
-        return true;
+    bool verified;
+    {
+        std::lock_guard<std::mutex> guard(protocol_mutex_);
+        // Type-1 feedback includes the host's software offset. Only the raw
+        // drive position is expected to be zero after a hardware calibration.
+        const double position = get_motor_pos() - motor_zero_offset_;
+        verified = feedback_count_.load() > baseline && last_feedback_at_ >= requested &&
+                   feedback_header_ == 0x20 && std::isfinite(position) &&
+                   std::abs(position) <= judgment_accuracy_threshold;
     }
+    LroMotorDriver::unlock_motor();
+    if (!verified && logger_) logger_->warn("motor_id: {} set zero readback not confirmed", motor_id_);
+    return verified;
 }
 
 bool LroMotorDriver::request_lro_zero() {
@@ -340,6 +348,31 @@ void LroMotorDriver::get_motor_param(uint8_t param_cmd) {
     {
         response_count_++;
     }
+}
+
+// Dedicated read-only chain discovery. The chain owner opens no version
+// worker. Reuse the driver's single pending query and its existing RX filter,
+// without reclassifying query replies as control-loop telemetry.
+bool LroMotorDriver::request_lro_probe(uint8_t code) {
+    if (comm_type_ != CommType::CANFD ||
+        (code != LRO_QRY_POS && code != LRO_QRY_SPD && code != LRO_QRY_VERSION)) return false;
+    {
+        std::lock_guard<std::mutex> guard(version_mutex_);
+        versions_.erase(code);
+        pending_version_ = code;
+        version_deadline_ = std::chrono::steady_clock::now() + std::chrono::milliseconds(40);
+    }
+    canfd_frame query{};
+    query.can_id = motor_id_;
+    query.len = 2;
+    query.flags = CANFD_BRS;
+    query.data[0] = 0xE0;
+    query.data[1] = code;
+    if (canfd_->try_transmit(query)) return true;
+    std::lock_guard<std::mutex> guard(version_mutex_);
+    if (pending_version_ == code) pending_version_ = 0;
+    versions_.erase(code);
+    return false;
 }
 
 bool LroMotorDriver::request_version(uint8_t code) {

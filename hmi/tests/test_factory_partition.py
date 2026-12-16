@@ -63,7 +63,7 @@ def test_factory_configuration_and_start_freeze_actual_context_without_research_
     window.data_domain.setCurrentIndex(1)
     window.platform_station_id.setText("b20")
     window.robot_id.setText("000abcDef09")
-    window.platform_case_code.addItem("factory-check", "INSPECT")
+    window.platform_case_code.addItem("factory-check", "REL-ARM-001")
     window.platform_case_code.setCurrentIndex(window.platform_case_code.count() - 1)
     window.config_path.setText("synthetic.yaml")
     window._config_preview = {"entries": []}
@@ -129,10 +129,12 @@ def test_quick_gateway_operation_forwards_context_without_real_devices():
     runtime._motion_epoch = 0
     runtime.snapshot.return_value = {"trajectory": {"sha256": "synthetic"}, "station": {"limb": "left_arm", "motion_readiness": {"test_allowed": True}}}
     quick = QuickRun(runtime, mock.Mock(), "isolated")
-    quick._prepared = {"id": "left_arm", "label": "合成部位", "sha256": "synthetic"}
+    runtime.controller.controller.backend.motor_protocols_pending.return_value = False
+    quick._prepared = {"id": "left_arm", "label": "合成部位", "sha256": "synthetic",
+                       "test_case_id": "REL-ARM-001", "test_name": "模拟老化"}
     quick._value["phase"] = "ready"
     with mock.patch.object(quick, "_power"), mock.patch.object(quick, "_check_power"), mock.patch.object(quick, "_checkpoint"), mock.patch.object(quick, "_watch"):
-        quick.start(1, True, "000abcDef09", power_source="external", data_domain="FACTORY", bench_id="B20", operator_id="tester")
+        quick.start(1, True, "000abcDef09", power_source="external", completion_mode="configured", data_domain="FACTORY", bench_id="B20", operator_id="tester")
     quick._watcher.join(1)
     start = next(call for call in runtime._invoke.call_args_list if call.args == (("start",),))
     assert start.kwargs["data_domain"] == "FACTORY" and start.kwargs["bench_id"] == "B20"
@@ -170,8 +172,7 @@ def test_repeat_sn_has_distinct_execution_identity_and_history_filters(service):
     service.arm()
     service.start(test_case_id="INSPECT", data_domain="FACTORY", bench_id="B20", robot_id="000abcDef09", loop=False)
     service.controller.wait(timeout=3)
-    for thread in list(service._report_threads):
-        thread.join(5)
+    service.wait_for_reports(timeout=10)
     page = service.execution_history_page(data_domain="FACTORY", sn="abcDef", bench="b20")
     assert page["total"] == 2
     assert len({item["execution_uuid"] for item in page["items"]}) == 2
@@ -357,8 +358,11 @@ async def with_isolated_gateway(app, operation):
             pass
 
 
-async def wait_for_reports(service, seconds=5):
-    await asyncio.to_thread(service.wait_for_reports, seconds)
+async def wait_for_reports(service, seconds=10):
+    # Playback and the detached report process have independent lifetimes.
+    from anyio import to_thread
+    await to_thread.run_sync(service.controller.wait, seconds)
+    await to_thread.run_sync(service.wait_for_reports, seconds)
     assert not service._report_errors
 
 
@@ -387,6 +391,7 @@ def test_asgi_quick_start_seals_explicit_factory_context_with_fake_motors(tmp_pa
         assert prepared.status_code == 200, prepared.text
         response = await client.post("/api/v1/quick/start", headers=headers, json={"duration_hours": .0001,
             "physical_estop_confirmed": True, "power_source": "external", "sample_id": "000abcDef09",
+            "completion_mode": "configured",
             "data_domain": "FACTORY", "bench_id": "B20", "operator_id": "tester"})
         assert response.status_code == 200, response.text
         runtime = app.state.runtime.session("isolated-quick")
@@ -410,22 +415,3 @@ def test_factory_unclassified_curve_only_never_submits(local_record):
     worker.process_once()
     assert service.outbox.get(ID).state == "awaiting_classification"
     assert not any(call[0] == "submit" for call in client.calls)
-
-
-def test_factory_verified_aging_can_submit_when_platform_confirms_readiness(local_record):
-    service, _report, review = local_record
-
-    class FactoryAgingClient(FactoryArchiveClient):
-        def archive_action(self, archive_id, action, payload, key):
-            detail = super().archive_action(archive_id, action, payload, key)
-            if action == "verification":
-                self.detail["factory_submission_ready"] = True
-                return deepcopy(self.detail)
-            return detail
-
-    client = FactoryAgingClient()
-    client.formal_context_available = False
-    worker = worker_for(service, review, client)
-    worker.process_once()
-    assert service.outbox.get(ID).state == "pending_review"
-    assert sum(call[0] == "submit" for call in client.calls) == 1

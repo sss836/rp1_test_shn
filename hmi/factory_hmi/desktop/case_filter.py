@@ -52,6 +52,8 @@ LIMB_LABELS: tuple[tuple[str, str], ...] = (
 
 
 def limb_label(key: str) -> str:
+    if key == "motor_chain":
+        return "电机串联测试"
     for code, label in LIMB_LABELS:
         if code == key:
             return label

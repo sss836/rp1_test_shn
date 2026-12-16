@@ -214,6 +214,7 @@ def evaluate_factory_quality(
     joints: Sequence[Mapping[str, Any]],
     *,
     non_monotonic: bool = False,
+    contains_rp: bool = False,
 ) -> dict[str, Any] | None:
     """Evaluate recorded factory metrics with the run's frozen reference policy."""
     policy = context.get("factory_quality_policy")
@@ -224,6 +225,13 @@ def evaluate_factory_quality(
     version = policy.get("criteria_version")
     includes_motors = version in (CRITERIA_VERSION, _CRITERIA_VERSION_V2)
     known_version = includes_motors or version == _LEGACY_CRITERIA_VERSION
+    # Legacy criteria only froze joint names. Never compare an RP axis
+    # against an LRO envelope, even if the old names and trajectory match.
+    contains_rp = contains_rp or any(
+        motor["motor_type"].strip() == "RP" for motor in _identity(context, include_motors=True)["motors"]
+    )
+    if contains_rp:
+        profile = None
     valid_policy = (
         policy.get("schema_version") == POLICY_SCHEMA
         and known_version
@@ -267,6 +275,9 @@ def evaluate_factory_quality(
         "metrics": metrics,
         "execution_checks": [],
     }
+    if contains_rp:
+        result["reason"] = "含 RP 自研电机，现有工厂质量判据仅适用于 LRO，本次未判定"
+        return result
     if not valid_policy:
         result["reason"] = (str(policy.get("reason")) if policy.get("matched") is False and policy.get("reason")
                             else "冻结工厂判据无效或与本次执行不匹配")

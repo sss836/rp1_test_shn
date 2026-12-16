@@ -7,6 +7,7 @@
 #include "drivers/dm/dm_motor_driver.hpp"
 #include "drivers/evo/evo_motor_driver.hpp"
 #include "drivers/lro/lro_motor_driver.hpp"
+#include "drivers/rp/rp_motor_driver.hpp"
 #include "drivers/xyn/xyn_motor_driver.hpp"
 
 namespace py = pybind11;
@@ -17,10 +18,13 @@ namespace py = pybind11;
 #ifdef RP1_SDK_TESTING
 #include "fake_motor.hpp"
 #include "lro_protocol.hpp"
+#include "rp_transport.hpp"
 #endif
 
 PYBIND11_MODULE(RP1_SDK_MODULE_NAME, m) {
     m.doc() = "Motor Driver Python SDK"; 
+
+    m.attr("RP_BATCH_SLOTS") = RPMotorDriver::kBatchSlots;
 
     py::enum_<MotorDriver::MotorControlMode_e>(m, "MotorControlMode")
         .value("NONE", MotorDriver::MotorControlMode_e::NONE)
@@ -48,6 +52,10 @@ PYBIND11_MODULE(RP1_SDK_MODULE_NAME, m) {
         .def("write_motor_flash", &MotorDriver::write_motor_flash, py::call_guard<py::gil_scoped_release>())
         .def("get_motor_param", &MotorDriver::get_motor_param, py::call_guard<py::gil_scoped_release>())
         .def("request_version", &MotorDriver::request_version, py::call_guard<py::gil_scoped_release>())
+        .def("request_lro_probe", [](MotorDriver& driver, uint8_t code) {
+            auto* lro = dynamic_cast<LroMotorDriver*>(&driver);
+            return lro && lro->request_lro_probe(code);
+        }, py::arg("code"), py::call_guard<py::gil_scoped_release>())
         .def("version_payload", &MotorDriver::version_payload)
         .def("set_lro_protocol_profile", &MotorDriver::set_lro_protocol_profile)
         .def("get_lro_protocol_profile", &MotorDriver::get_lro_protocol_profile)
@@ -57,6 +65,15 @@ PYBIND11_MODULE(RP1_SDK_MODULE_NAME, m) {
         .def("motor_mit_cmd", static_cast<void (MotorDriver::*)(float, float, float, float, float)>(&MotorDriver::motor_mit_cmd), py::call_guard<py::gil_scoped_release>())
         .def("motors_mit_cmd", [](MotorDriver& self, std::vector<float> f_p, std::vector<float> f_v,
                                         std::vector<float> f_kp, std::vector<float> f_kd, std::vector<float> f_t) {
+            if (auto* rp = dynamic_cast<RPMotorDriver*>(&self)) {
+                for (auto* field : {&f_p, &f_v, &f_kp, &f_kd, &f_t}) {
+                    if (field->size() != RPMotorDriver::kBatchSlots) {
+                        throw std::invalid_argument("RP MIT requires five arrays of exactly seven slots (index = ID - 1)");
+                    }
+                }
+                rp->motor_mit_cmd(f_p.data(), f_v.data(), f_kp.data(), f_kd.data(), f_t.data());
+                return;
+            }
             float p_arr[8] = {}, v_arr[8] = {}, kp_arr[8] = {}, kd_arr[8] = {}, t_arr[8] = {};
             for (size_t i = 0; i < 8 && i < f_p.size(); i++) {
                 p_arr[i] = f_p[i];
@@ -70,6 +87,7 @@ PYBIND11_MODULE(RP1_SDK_MODULE_NAME, m) {
         .def("set_motor_control_mode", &MotorDriver::set_motor_control_mode)
         .def("get_response_count", &MotorDriver::get_response_count)
         .def("get_lro_feedback_observation", &MotorDriver::get_lro_feedback_observation)
+        .def("get_rp_feedback_observation", &MotorDriver::get_rp_feedback_observation)
         .def("get_feedback_count", &MotorDriver::get_feedback_count)
         .def("refresh_motor_status", &MotorDriver::refresh_motor_status, py::call_guard<py::gil_scoped_release>())
         .def("reset_motor_id", &MotorDriver::reset_motor_id, py::call_guard<py::gil_scoped_release>())
@@ -84,11 +102,13 @@ PYBIND11_MODULE(RP1_SDK_MODULE_NAME, m) {
         .def("get_motor_dc_bus_current", &MotorDriver::get_motor_dc_bus_current)
         .def("get_motor_drive_enabled", &MotorDriver::get_motor_drive_enabled)
         .def("get_motor_feedback_header", &MotorDriver::get_motor_feedback_header)
+        .def("get_motor_mos_temperature", &MotorDriver::get_motor_mos_temperature)
         .def("get_motor_temperature", &MotorDriver::get_motor_temperature)
         .def("clear_motor_error", &MotorDriver::clear_motor_error, py::call_guard<py::gil_scoped_release>())
         .def("get_can_name", &MotorDriver::get_can_name);
 
 #ifdef RP1_SDK_TESTING
+    bind_rp_test_transport(m);
     m.def("_test_create_version_motor", &version_test_motor);
     m.def("_test_lro_version_checks", &version_native_checks, py::call_guard<py::gil_scoped_release>());
     m.def("_test_lro_feedback_profiles", &lro_native_feedback_checks);

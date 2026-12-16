@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from ..motor_ota_policy import MODEL_NAMES, firmware_generation
 from .lro_query import valid_query_header
+from scripts.rp1_limb_common import RP_MODELS
 
 
 def decode_version(payload: bytes) -> dict:
@@ -72,7 +73,8 @@ class MotorVersions:
     def _empty(e):
         return {"index": e.index, "interface": e.interface, "motor_id": e.motor_id,
                 "joint_name": e.joint_name, "motor_type": e.motor_type,
-                "model": MODEL_NAMES.get(e.motor_model) if e.motor_type.upper() == "LRO" else None,
+                "model": MODEL_NAMES.get(e.motor_model) if e.motor_type.upper() == "LRO" else (
+                    RP_MODELS[e.motor_model] if e.motor_type.upper() == "RP" else None),
                 "status": "unknown", "raw_firmware": None, "software": None,
                 "hardware": None, "protocol": None, "observed_at": None,
                 "raw_responses": {}, "errors": {}, "_monotonic": None}

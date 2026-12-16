@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QPushButton,
+    QSizePolicy,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -87,7 +88,7 @@ class _TrendChart(QWidget):
             legend.addWidget(check)
         legend.addStretch(1)
         layout.addLayout(legend)
-        self.setMinimumHeight(190)
+        self.setMinimumHeight(156)
 
     def set_samples(self, samples: list[Mapping[str, Any]]) -> None:
         self.samples = samples[-300:]
@@ -232,9 +233,22 @@ class PlcCabinetPage(QWidget):
         self.refresh()
 
     def _build(self) -> None:
+        from .station_dashboard import scroll, segments, style
+
+        style(self)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground)
+        self.setStyleSheet(self.styleSheet() + """
+            QWidget#tabPage {background:#f2f5f9;}
+            QLabel#controlHint {padding:3px 5px;font-size:12px;}
+            QLabel#infoPanel, QLabel#flowStep {padding:3px 7px; min-height:21px; font-size:13px;}
+            QLabel#channelState, QLabel#channelMetric {font-size:13px; font-weight:500;}
+            QLabel#channelTitle {font-size:14px;}
+            QLabel#readingCaption {font-size:13px; color:#415777; background:#f3f6fa; padding:5px 3px;}
+        """)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 4)
-        layout.setSpacing(12)
+        layout.setSpacing(8)
+        header = QHBoxLayout()
         title = QLabel("PLC 配电柜")
         title.setObjectName("pageHeading")
         description = QLabel(
@@ -243,17 +257,30 @@ class PlcCabinetPage(QWidget):
         )
         description.setObjectName("pageDescription")
         self.description = description
-        layout.addWidget(title)
-        layout.addWidget(description)
+        header.addWidget(title)
+        self.sections, section_buttons = segments(self, ("总控与电源", "通道与趋势"))
+        header.addLayout(section_buttons)
         self.coordination_state = QLabel("PLC 为所有窗口共享；正在同步控制状态")
         self.coordination_state.setObjectName("infoPanel")
         self.coordination_state.setWordWrap(True)
-        layout.addWidget(self.coordination_state)
+        self.coordination_state.setTextFormat(Qt.TextFormat.PlainText)
+        header.addWidget(self.coordination_state, 1)
+        layout.addLayout(header)
+        self.fault = QLabel("故障：等待反馈")
+        self.fault.setObjectName("faultBarOk")
+        self.fault.setWordWrap(True)
+        self.fault.setTextFormat(Qt.TextFormat.PlainText)
+        layout.addWidget(self.fault)
+        body = QWidget()
+        content = QVBoxLayout(body)
+        content.setContentsMargins(0, 0, 0, 0)
+        content.setSpacing(8)
+        self.body_scroll = scroll(body)
 
         flow = QFrame()
         flow.setObjectName("phasePanel")
         flow_layout = QHBoxLayout(flow)
-        flow_layout.setContentsMargins(14, 10, 14, 10)
+        flow_layout.setContentsMargins(12, 6, 12, 6)
         flow_layout.setSpacing(8)
         self.flow_labels: list[QLabel] = []
         for index, text in enumerate(
@@ -269,18 +296,22 @@ class PlcCabinetPage(QWidget):
                 arrow.setObjectName("flowArrow")
                 flow_layout.addWidget(arrow)
         layout.addWidget(flow)
+        layout.addWidget(self.body_scroll, 1)
 
-        control_row = QHBoxLayout()
+        self.control_section = QWidget()
+        control_row = QHBoxLayout(self.control_section)
+        control_row.setContentsMargins(0, 0, 0, 0)
         control_row.setSpacing(12)
 
         system_group = QGroupBox("系统总控（安全顺序）")
         system_group.setObjectName("workflowCard")
         system_layout = QGridLayout(system_group)
-        system_layout.setContentsMargins(14, 18, 14, 14)
+        system_layout.setContentsMargins(14, 12, 14, 10)
         system_layout.setHorizontalSpacing(10)
-        system_layout.setVerticalSpacing(10)
+        system_layout.setVerticalSpacing(6)
         self.communication = QLabel("通信：连接中")
         self.communication.setObjectName("infoPanel")
+        self.communication.setWordWrap(True)
         self.phase = QLabel("阶段：—")
         self.phase.setObjectName("infoPanel")
         self.main_state = QLabel("主回路：—")
@@ -288,6 +319,9 @@ class PlcCabinetPage(QWidget):
         self.main_state.setWordWrap(True)
         self.ps1_state = QLabel("PS1：—")
         self.ps1_state.setObjectName("infoPanel")
+        self.ps1_state.setWordWrap(True)
+        system_layout.setColumnStretch(0, 3)
+        system_layout.setColumnStretch(1, 1)
         system_layout.addWidget(self.communication, 0, 0)
         system_layout.addWidget(self.phase, 0, 1)
         system_layout.addWidget(self.main_state, 1, 0, 1, 2)
@@ -324,29 +358,27 @@ class PlcCabinetPage(QWidget):
         primary_controls.setSpacing(8)
         primary_controls.addWidget(self.connect_button)
         primary_controls.addWidget(self.start_button, 2)
-        primary_controls.addWidget(self.stop_button)
-        system_layout.addLayout(primary_controls, 3, 0, 1, 2)
-        safety_controls = QHBoxLayout()
-        safety_controls.setSpacing(8)
-        safety_controls.addWidget(self.reset_button)
-        safety_controls.addWidget(self.all_stop_button)
-        system_layout.addLayout(safety_controls, 4, 0, 1, 2)
+        primary_controls.addWidget(self.reset_button)
+        # The two stop commands stay above the scrolling region on both views.
+        header.addWidget(self.stop_button)
+        header.addWidget(self.all_stop_button)
+        system_layout.addLayout(primary_controls, 5, 0, 1, 2)
         self.sequence_feedback = QLabel("总控反馈：尚未操作")
         self.sequence_feedback.setObjectName("controlHint")
         self.sequence_feedback.setWordWrap(True)
-        system_layout.addWidget(self.sequence_feedback, 5, 0, 1, 2)
+        system_layout.addWidget(self.sequence_feedback, 3, 0, 1, 2)
         self.reset_feedback = QLabel("PLC控制故障复位：等待协议状态")
         self.reset_feedback.setObjectName("controlHint")
         self.reset_feedback.setWordWrap(True)
-        system_layout.addWidget(self.reset_feedback, 6, 0, 1, 2)
+        system_layout.addWidget(self.reset_feedback, 4, 0, 1, 2)
         control_row.addWidget(system_group, 3)
 
         setpoint_group = QGroupBox("PS1 电源设定")
         setpoint_group.setObjectName("workflowCard")
         setpoint_layout = QGridLayout(setpoint_group)
-        setpoint_layout.setContentsMargins(14, 18, 14, 14)
+        setpoint_layout.setContentsMargins(14, 12, 14, 10)
         setpoint_layout.setHorizontalSpacing(10)
-        setpoint_layout.setVerticalSpacing(10)
+        setpoint_layout.setVerticalSpacing(6)
         voltage_label = QLabel("目标电压")
         voltage_label.setObjectName("fieldLabel")
         self.voltage_setpoint = QDoubleSpinBox()
@@ -366,13 +398,13 @@ class PlcCabinetPage(QWidget):
         self.current_setpoint.valueChanged.connect(self._mark_setpoint_dirty)
         self.current_setpoint.lineEdit().textEdited.connect(self._mark_setpoint_dirty)
         setpoint_layout.addWidget(voltage_label, 0, 0)
-        setpoint_layout.addWidget(self.voltage_setpoint, 0, 1)
-        setpoint_layout.addWidget(current_label, 1, 0)
+        setpoint_layout.addWidget(current_label, 0, 1)
+        setpoint_layout.addWidget(self.voltage_setpoint, 1, 0)
         setpoint_layout.addWidget(self.current_setpoint, 1, 1)
         self.apply_setpoints_button = QPushButton("应用设定并顺序启动")
         self.apply_setpoints_button.setObjectName("primaryButton")
         self.apply_setpoints_button.clicked.connect(self._apply_setpoints)
-        setpoint_layout.addWidget(self.apply_setpoints_button, 2, 0, 1, 2)
+        setpoint_layout.addWidget(self.apply_setpoints_button, 6, 0, 1, 2)
         self.setpoint_summary = QLabel("设定回读：—\nPS1实际输出：—")
         self.setpoint_summary.setObjectName("infoPanel")
         self.setpoint_summary.setWordWrap(True)
@@ -385,19 +417,30 @@ class PlcCabinetPage(QWidget):
         self.setpoint_hint.setObjectName("muted")
         self.setpoint_hint.setWordWrap(True)
         setpoint_layout.addWidget(self.setpoint_hint, 5, 0, 1, 2)
+        description.setWordWrap(True)
+        setpoint_layout.addWidget(description, 7, 0, 1, 2)
         control_row.addWidget(setpoint_group, 2)
-        layout.addLayout(control_row)
-
-        self.fault = QLabel("故障：无")
-        self.fault.setObjectName("faultBarOk")
-        self.fault.setWordWrap(True)
-        layout.addWidget(self.fault)
+        content.addWidget(self.control_section)
 
         channel_group = QGroupBox("CH1～CH4 单路使能")
         channel_group.setObjectName("workflowCard")
-        channel_layout = QHBoxLayout(channel_group)
-        channel_layout.setContentsMargins(12, 18, 12, 12)
-        channel_layout.setSpacing(10)
+        channel_layout = QGridLayout(channel_group)
+        channel_layout.setContentsMargins(12, 12, 12, 10)
+        channel_layout.setHorizontalSpacing(6)
+        channel_layout.setVerticalSpacing(5)
+        for col, (name, weight) in enumerate((
+            ("通道 · 样机 / CAN", 6), ("物理许可", 4), ("PLC 通道许可", 5),
+            ("电压 V", 3), ("电流 A", 3), ("功率 W", 3), ("启动策略", 5),
+            ("反馈", 7), ("单路控制", 5),
+        )):
+            caption = QLabel(name)
+            caption.setObjectName("readingCaption")
+            caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            caption.setFixedHeight(30)
+            channel_layout.addWidget(caption, 0, col)
+            channel_layout.setColumnStretch(col, weight)
+        self.channel_current: list[QLabel] = []
+        self.channel_power: list[QLabel] = []
         self.channel_checks: list[QCheckBox] = []
         self.channel_titles: list[QLabel] = []
         self.channel_physical: list[QLabel] = []
@@ -407,19 +450,18 @@ class PlcCabinetPage(QWidget):
         self.channel_buttons: list[QPushButton] = []
         for row in range(4):
             channel = row + 1
-            card = QFrame()
-            card.setObjectName("channelCard")
-            card_layout = QVBoxLayout(card)
-            card_layout.setContentsMargins(12, 10, 12, 12)
-            card_layout.setSpacing(7)
+            channel_layout.setRowStretch(channel, 1)
             card_title = QLabel(f"CH{channel}  ·  DUT{channel} / can{row}")
             card_title.setObjectName("channelTitle")
-            physical_label = QLabel("物理许可：—")
+            physical_label = QLabel("—")
             physical_label.setObjectName("channelState")
-            permit_label = QLabel("PLC通道许可：—")
+            permit_label = QLabel("—")
             permit_label.setObjectName("channelState")
-            measurement = QLabel("0.00 V   0.00 A\n0.00 W   模拟量 —")
-            measurement.setObjectName("channelMetric")
+            measurement, amps, watts = QLabel("—"), QLabel("—"), QLabel("—")
+            for reading in (measurement, amps, watts):
+                reading.setObjectName("channelMetric")
+            self.channel_current.append(amps)
+            self.channel_power.append(watts)
             checkbox = QCheckBox("系统总使能时投入")
             checkbox.setChecked(True)
             button = QPushButton(f"CH{channel} 单路投入")
@@ -430,13 +472,14 @@ class PlcCabinetPage(QWidget):
             hint = QLabel("等待状态")
             hint.setObjectName("controlHint")
             hint.setWordWrap(True)
-            card_layout.addWidget(card_title)
-            card_layout.addWidget(physical_label)
-            card_layout.addWidget(permit_label)
-            card_layout.addWidget(measurement)
-            card_layout.addWidget(checkbox)
-            card_layout.addWidget(button)
-            card_layout.addWidget(hint)
+            for col, widget in enumerate((
+                card_title, physical_label, permit_label, measurement, amps, watts,
+                checkbox, hint, button,
+            )):
+                if isinstance(widget, QLabel):
+                    widget.setAlignment(Qt.AlignmentFlag.AlignCenter)
+                    widget.setTextFormat(Qt.TextFormat.PlainText)
+                channel_layout.addWidget(widget, channel, col)
             self.channel_checks.append(checkbox)
             self.channel_titles.append(card_title)
             self.channel_physical.append(physical_label)
@@ -444,18 +487,20 @@ class PlcCabinetPage(QWidget):
             self.channel_measurements.append(measurement)
             self.channel_hints.append(hint)
             self.channel_buttons.append(button)
-            channel_layout.addWidget(card, 1)
-        layout.addWidget(channel_group)
-
-        trend_group = QGroupBox("实时趋势")
-        trend_group.setObjectName("workflowCard")
+        content.addWidget(channel_group, 1)
+        self.trend_section = QWidget()
+        secondary = QVBoxLayout(self.trend_section)
+        secondary.setContentsMargins(0, 0, 0, 0)
+        secondary.setSpacing(8)
+        trend_group = QFrame()
+        trend_group.setObjectName("contentCard")
         charts = QHBoxLayout(trend_group)
-        charts.setContentsMargins(10, 16, 10, 8)
+        charts.setContentsMargins(10, 6, 10, 6)
         self.voltage_chart = _TrendChart("电压趋势", "Voltage", "V", 50.0)
         self.current_chart = _TrendChart("电流趋势", "Current", "A", 50.0)
         charts.addWidget(self.voltage_chart, 1)
         charts.addWidget(self.current_chart, 1)
-        layout.addWidget(trend_group)
+        secondary.addWidget(trend_group, 3)
 
         log_group = QGroupBox(
             "操作日志（UTC时间 / 用户 / 旧值 / 新值 / 序号 / PLC确认）"
@@ -473,9 +518,25 @@ class PlcCabinetPage(QWidget):
         self.logs.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
-        self.logs.setMinimumHeight(170)
+        self.logs.setMinimumHeight(75)
+        self.logs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Ignored)
+        self.logs.setShowGrid(False)
+        self.logs.verticalHeader().setDefaultSectionSize(32)
         log_layout.addWidget(self.logs)
-        layout.addWidget(log_group, 1)
+        secondary.addWidget(log_group, 2)
+        content.addWidget(self.trend_section, 3)
+        self.trend_section.hide()
+        self.sections.idClicked.connect(self._show_section)
+        # Do not expose power-up or reset commands before the first PLC snapshot.
+        for button in (self.start_button, self.apply_setpoints_button, self.reset_button,
+                       *self.channel_buttons, *self.channel_checks):
+            button.setEnabled(False)
+
+    def _show_section(self, index: int) -> None:
+        self.control_section.setVisible(index == 0)
+        self.trend_section.setVisible(index == 1)
+        self.body_scroll.verticalScrollBar().setValue(0)
+
 
     def _toggle_communication(self) -> None:
         if self._snapshot.get("communication_enabled", False):
@@ -730,7 +791,7 @@ class PlcCabinetPage(QWidget):
                 f"CH{row + 1}  ·  DUT{row + 1} / "
                 f"{can_map.get(f'DUT{row + 1}', f'can{row}')}"
             )
-            self.channel_physical[row].setText(f"物理许可：{_text(physical_value)}")
+            self.channel_physical[row].setText(_text(physical_value) if fresh and _at(status.get("PhysicalPermit"), row) is not None else "—")
             set_tone(
                 self.channel_physical[row],
                 "success"
@@ -739,16 +800,18 @@ class PlcCabinetPage(QWidget):
                 if physical_value is False
                 else "warning",
             )
-            self.channel_permits[row].setText(f"PLC通道许可：{_text(permit_value)}")
+            self.channel_permits[row].setText(_text(permit_value) if fresh and _at(status.get("ChannelPermit"), row) is not None else "—")
             set_tone(
                 self.channel_permits[row],
                 "success" if permit_value else "neutral",
             )
             analog_state = "有效" if valid_mask & (1 << row) else "无效"
-            self.channel_measurements[row].setText(
-                f"{_text(_at(voltage, row))} V   {_text(_at(current, row))} A\n"
-                f"{_text(_at(power, row))} W   模拟量{analog_state}"
-            )
+            for widget, readings in ((self.channel_measurements[row], voltage),
+                                     (self.channel_current[row], current), (self.channel_power[row], power)):
+                raw = _at(readings, row)
+                valid = fresh and bool(valid_mask & (1 << row)) and type(raw) in (int, float) and math.isfinite(raw)
+                widget.setText(f"{raw:.2f}" if valid else "—")
+                widget.setToolTip(f"模拟量{analog_state}" if fresh else "等待有效通信")
             feedback_state = str(item_feedback.get("state") or "confirmed")
             feedback_detail = str(item_feedback.get("detail") or "")
             if feedback_state == "pending":

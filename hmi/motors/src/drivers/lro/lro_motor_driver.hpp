@@ -136,6 +136,7 @@ class LroMotorDriver : public MotorDriver {
     virtual bool write_motor_flash() override;
     virtual void get_motor_param(uint8_t param_cmd) override;
     bool request_version(uint8_t code) override;
+    bool request_lro_probe(uint8_t code);
     std::vector<uint8_t> version_payload(uint8_t code) override;
     bool set_lro_protocol_profile(const std::string& profile) override;
     std::optional<std::string> get_lro_protocol_profile() const override;

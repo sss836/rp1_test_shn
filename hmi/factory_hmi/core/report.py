@@ -279,6 +279,7 @@ def _entry_map(context: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         if name:
             result[name] = {
                 "motor_id": int(raw.get("motor_id", index)),
+                "motor_type": raw.get("motor_type"),
                 "module_name": str(
                     raw.get("module_name")
                     or context.get("module_name")
@@ -297,6 +298,7 @@ def _joint_metrics(
     expected_samples: int,
     max_gap: float,
 ) -> list[dict[str, Any]]:
+    from .streaming_metrics import is_rp_channel
     names = _joint_names(fields)
     if not names:
         raise ValueError("telemetry CSV contains no joint position columns")
@@ -347,7 +349,8 @@ def _joint_metrics(
             else None
         )
         peak_temperature = max(temperatures) if temperatures else None
-        torques = [
+        is_rp = is_rp_channel(name, entries.get(name, {}), fields)
+        torques = [] if is_rp else [
             abs(value)
             for _, row in samples
             if (value := (_finite(row.get(f"{name}_torque_nm")) if _finite(row.get(f"{name}_torque_nm")) is not None else _finite(row.get(f"{name}_estimated_torque_nm")))) is not None
@@ -367,7 +370,7 @@ def _joint_metrics(
                 fault_count += 1
             active_fault = fault
         entry = entries.get(name, {})
-        rated = _finite(ratings.get(name))
+        rated = None if is_rp else _finite(ratings.get(name))
         p999 = _quantile(torques, 0.999)
         result.append(
             {
@@ -635,9 +638,15 @@ def _module_metrics(
 def _build_summary(
     csv_path: Path,
     context: Mapping[str, Any],
+    *,
+    rp_measurements: dict | None = None,
 ) -> dict[str, Any]:
     from .streaming_metrics import analyze
-    valid_time_rows, non_monotonic, max_gap, expected, joints = analyze(csv_path, context)
+    if rp_measurements is None:
+        rp_measurements = {}
+    valid_time_rows, non_monotonic, max_gap, expected, joints = analyze(
+        csv_path, context, rp_measurements=rp_measurements
+    )
     active_seconds = max(0.0, float(context.get("active_seconds") or 0.0))
     record_rate_hz = max(0.0, float(context.get("record_rate_hz") or 0.0))
     completeness = min(1.0, valid_time_rows / expected if expected > 0 else 0.0)
@@ -705,14 +714,17 @@ def _build_summary(
     if context.get("factory_quality_policy") is not None:
         from .factory_quality import evaluate_factory_quality
         factory_quality = evaluate_factory_quality(
-            context, result["quality"], joints, non_monotonic=non_monotonic or not valid_time_rows
+            context, result["quality"], joints, contains_rp=bool(rp_measurements),
+            non_monotonic=non_monotonic or not valid_time_rows
         )
         if factory_quality is not None:
             result["factory_quality"] = factory_quality
     return result
 
 
-def _render_report(summary: Mapping[str, Any], manifest_identity: Mapping[str, Any]) -> str:
+def _render_report(summary: Mapping[str, Any], manifest_identity: Mapping[str, Any], *, context=None) -> str:
+    # Keep strict v1 summary JSON intact. The sealed execution context owns details.
+    context = context or {}
     timing = summary["timing"]
     quality = summary["quality"]
     verdict = summary["verdict"]
@@ -741,6 +753,17 @@ def _render_report(summary: Mapping[str, Any], manifest_identity: Mapping[str, A
         f"Criteria version: `{verdict['criteria_version']}`",
         "",
     ]
+    if fault := context.get("terminal_fault"):
+        lines.extend(["", "## 终止故障", "", "故障反馈可能在有效记录截止后被拒绝。原始 CSV 的零错误行不代表本次无故障。",
+                      "", "```json", json.dumps(fault, ensure_ascii=False, sort_keys=True), "```", ""])
+    if obs := context.get("observation_quality"):
+        lines.extend(["", "## 采样质量", "",
+                      f"有效列观测 {obs['observations']} 行，字段数异常 {obs['incomplete_batches']} 次，最长间隔 {number(obs['max_interval_s'])} 秒，末次观测 {number(obs['last_observation_s'])} 秒。",
+                      "观察值按源序号或时间戳区分。变化数含首帧，重复数不计作独立样本。无来源标识时仅显示观测行数。", "",
+                      "|关节|来源变化|重复|标识缺失|序号回退|最大反馈年龄 (s)|", "|---|---:|---:|---:|---:|---:|"])
+        for c in obs["channels"]:
+            lines.append(f"|{c['joint']}|{c['transitions']}|{c['repeated']}|{c['unavailable']}|{c['resets']}|{number(c['maximum_age_s'])}|")
+        lines.extend(["", "### 判定依据", ""])
     if verdict["reasons"]:
         lines.extend(f"- {reason}" for reason in verdict["reasons"])
     elif verdict["criteria_version"] == "UNCONFIGURED":
@@ -786,14 +809,18 @@ def _render_report(summary: Mapping[str, Any], manifest_identity: Mapping[str, A
             "",
         ]
     )
+    from .streaming_metrics import describe_rp
     for joint in summary["joint_metrics"]:
+        rp = (context.get("rp_measurements") or {}).get(joint["joint_name"])
         lines.extend(
             [
                 f"### {joint['joint_name']}",
                 f"- Temperature start/end/peak: {joint['temperature_start_c']} / {joint['temperature_end_c']} / {joint['temperature_peak_c']} °C",
                 f"- Temperature end/peak rise: {joint['temperature_rise_c']} / {joint['temperature_peak_rise_c']} °C",
-                f"- {'Estimated torque (Iq × device-read Kt)' if joint.get('torque_is_estimated') else 'Torque'} peak/P99.9/mean absolute: {joint['torque_peak_abs_nm']} / {joint['torque_p999_abs_nm']} / {joint['torque_mean_abs_nm']} N·m",
-                f"- Rated torque/utilization: {joint['rated_torque_nm']} N·m / {joint['torque_utilization']}",
+                *([f"- {describe_rp(rp)}"] if rp is not None else [
+                    f"- {'Estimated torque (Iq × device-read Kt)' if joint.get('torque_is_estimated') else 'Torque'} peak/P99.9/mean absolute: {joint['torque_peak_abs_nm']} / {joint['torque_p999_abs_nm']} / {joint['torque_mean_abs_nm']} N·m",
+                    f"- Rated torque/utilization: {joint['rated_torque_nm']} N·m / {joint['torque_utilization']}",
+                ]),
                 f"- Tracking RMS/max: {joint['tracking_rms_rad']} / {joint['tracking_max_rad']} rad",
                 f"- Fault intervals: {joint['fault_count']}",
                 "",
@@ -855,6 +882,25 @@ class ReportManager:
             finally:
                 fcntl.flock(lock, fcntl.LOCK_UN)
 
+    def recover_publication(self, test_id: str) -> None:
+        """Under evidence_lock only. Complete an interrupted two-file publication."""
+        key = _safe_test_id(test_id)
+        destination = self.executions_root / key
+        pending = self.exports_root / f".{key}.pending.tar.gz"
+        target = self.exports_root / f"{key}.tar.gz"
+        if destination.is_symlink() or pending.is_symlink() or target.is_symlink():
+            raise ValueError("执行包路径不能是符号链接")
+        if not pending.is_file():
+            return
+        if target.exists() and not pending.samefile(target):
+            raise ValueError("检测到不同的执行包，保留两份证据等待核对")
+        validate_baseline(destination, pending)
+        if not target.exists():
+            os.link(pending, target)
+            _fsync_directory(self.exports_root)
+        pending.unlink()
+        _fsync_directory(self.exports_root)
+
     def validate(self, test_id: str) -> dict[str, Any]:
         return validate_baseline(self.execution_dir(test_id), self.bundle_path(test_id))
 
@@ -880,8 +926,15 @@ class ReportManager:
         test_id = _safe_test_id(str(normalized["test_id"]))
         destination = self.executions_root / test_id
         bundle_path = self.exports_root / f"{test_id}.tar.gz"
-        if destination.exists() or bundle_path.exists():
+        temporary_bundle = self.exports_root / f".{test_id}.pending.tar.gz"
+        if destination.exists() or destination.is_symlink() or bundle_path.exists() or bundle_path.is_symlink():
             raise ValueError("执行证据已封存，禁止覆盖；重新分析只能追加本地版本")
+        if temporary_bundle.exists() or temporary_bundle.is_symlink():
+            # No published directory. Keep the orphan for inspection on restart.
+            if temporary_bundle.is_symlink() or not temporary_bundle.is_file():
+                raise ValueError("无法识别暂存执行包")
+            orphan = Path(tempfile.mkdtemp(prefix=".unpublished-", dir=self.exports_root))
+            os.rename(temporary_bundle, orphan / "bundle.tar.gz")
         temporary = Path(
             tempfile.mkdtemp(prefix=f".{test_id}.", dir=self.executions_root)
         )
@@ -889,19 +942,26 @@ class ReportManager:
             telemetry = temporary / TELEMETRY_PATH
             telemetry.parent.mkdir(parents=True, exist_ok=True)
             from .recording.segments import copy_logical_csv
-            copy_logical_csv(source, telemetry)
+            parts = copy_logical_csv(source, telemetry)
             segment_manifest = source.with_suffix(".segments.json")
             if segment_manifest.exists():
-                from .recording.segments import sources
-                parts = sources(source)
                 original = json.loads(segment_manifest.read_text())
                 segment_root = temporary / "telemetry/segments"
                 segment_root.mkdir()
                 descriptors = []
                 for index, part in enumerate(parts):
                     target = segment_root / f"{index:06d}.csv"
-                    shutil.copyfile(part, target)
-                    with target.open("rb") as handle: os.fsync(handle.fileno())
+                    # Verify the bytes we publish as we copy, without an extra
+                    # whole-record pass or trusting a previous path validation.
+                    digest = hashlib.sha256()
+                    with part.open("rb") as src, target.open("xb") as dst:
+                        while block := src.read(1024 * 1024):
+                            digest.update(block)
+                            dst.write(block)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                    if digest.hexdigest() != original["segments"][index]["sha256"]:
+                        raise ValueError("segment changed during publication")
                     descriptors.append({key: value for key, value in original["segments"][index].items() if key not in {"path", "sealed"}})
                 run_manifest = {"schema_version": "run-segments-v1", "execution_uuid": normalized["execution_uuid"],
                     "logical_sha256": _sha256(telemetry), "logical_size_bytes": telemetry.stat().st_size,
@@ -926,6 +986,13 @@ class ReportManager:
                 sort_keys=True,
             ).encode("utf-8")
             _write_fsynced(temporary / "config/station.yaml", config_bytes)
+            # Seal derived RP facts alongside observation_quality. Never accept
+            # aggregates from a caller or history sidecar as measurements.
+            normalized.pop("rp_measurements", None)
+            rp_measurements = {}
+            summary = _build_summary(telemetry, normalized, rp_measurements=rp_measurements)
+            if rp_measurements:
+                normalized["rp_measurements"] = rp_measurements
             _write_fsynced(
                 temporary / "config/execution.json",
                 _json_bytes(self._rebuild_context(normalized)),
@@ -951,11 +1018,10 @@ class ReportManager:
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(log_source, target)
 
-            summary = _build_summary(telemetry, normalized)
             _write_fsynced(temporary / SUMMARY_PATH, _json_bytes(summary))
 
             identity = self._manifest_identity(normalized, summary)
-            report = _render_report(summary, identity)
+            report = _render_report(summary, identity, context=normalized)
             _write_fsynced(
                 temporary / "analysis/report.md",
                 report.encode("utf-8"),
@@ -986,15 +1052,19 @@ class ReportManager:
             _fsync_directory(temporary)
 
             # Build before publication; an existing execution is never replaced.
-            temporary_bundle = temporary.with_suffix(".tar.gz")
             _deterministic_tar_gz(temporary, temporary_bundle)
+            with temporary_bundle.open("rb") as handle:
+                os.fsync(handle.fileno())
+            _fsync_directory(self.exports_root)
             with publication() if publication is not None else nullcontext():
                 os.rename(temporary, destination)
-                os.rename(temporary_bundle, bundle_path)
                 _fsync_directory(self.executions_root)
+                os.link(temporary_bundle, bundle_path)
+                _fsync_directory(self.exports_root)
+                temporary_bundle.unlink()
                 _fsync_directory(self.exports_root)
             self.refresh_history_index(test_id)
-            self.write_ledger(self.iter_history())
+            self.write_ledger(None)
             return ReportResult(
                 execution_dir=destination,
                 manifest_path=destination / "manifest.json",
@@ -1007,7 +1077,8 @@ class ReportManager:
         except Exception:
             if temporary.exists():
                 shutil.rmtree(temporary, ignore_errors=True)
-            temporary.with_suffix(".tar.gz").unlink(missing_ok=True)
+            if not destination.exists():
+                temporary_bundle.unlink(missing_ok=True)
             raise
 
     def rebuild(self, test_id: str, *, actor: str, reason: str) -> ReportResult:
@@ -1021,10 +1092,11 @@ class ReportManager:
             context["config"] = yaml.safe_load((execution / "config/station.yaml").read_text(encoding="utf-8")) or {}
             context["acceptance"] = context.get("acceptance", context["config"].get("factory_hmi_acceptance", {}))
             context["trajectory"] = json.loads((execution / "trajectory/metadata.json").read_text(encoding="utf-8"))
-            summary = _build_summary(execution / TELEMETRY_PATH, context)
+            context["rp_measurements"] = {}
+            summary = _build_summary(execution / TELEMETRY_PATH, context, rp_measurements=context["rp_measurements"])
             manifest = self.manifest(test_id)
             summary_bytes = _json_bytes(summary)
-            report_bytes = _render_report(summary, manifest).encode("utf-8")
+            report_bytes = _render_report(summary, manifest, context=context).encode("utf-8")
             previous = self.analysis_revisions(test_id)
             number = max((item["revision"] for item in previous), default=0) + 1
             revision = {
@@ -1170,6 +1242,24 @@ class ReportManager:
             )
         )
 
+    def observation_details(self, test_id: str, manifest: Mapping[str, Any]) -> dict:
+        """Read only the sealed sampling facts, never station credentials or local paths."""
+        name = "config/execution.json"
+        entry = next((f for f in manifest.get("files", ()) if f.get("path") == name), None)
+        if not entry:
+            return {}
+        path = self.execution_dir(test_id) / name
+        if path.is_symlink() or path.parent.is_symlink() or path.stat().st_size > 2 * 1024**2:
+            raise ValueError("执行上下文无效")
+        raw = path.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != entry.get("sha256"):
+            raise ValueError("原始执行上下文与封存记录不匹配")
+        data = json.loads(raw)
+        fault = data.get("terminal_fault") or {}
+        quality = data.get("observation_quality") or {}
+        return {"fault": str(fault.get("message") or "故障详情请查看原始报告")[:400] if fault else "",
+                "quality": quality} if fault or quality else {}
+
     def local_correction_store(self, test_id: str):
         from .local_corrections import LocalCorrections
         execution = self.execution_dir(test_id)
@@ -1218,9 +1308,7 @@ class ReportManager:
 
     def rebuild_history_index(self) -> None:
         with self.evidence_lock():
-            for item in self._scan_history():
-                self.history_index.put(item)
-            self.history_index.finish_rebuild()
+            self.history_index.replace_all(self._scan_history())
 
     def refresh_history_index(self, test_id: str) -> None:
         for item in self._scan_history(test_id):
@@ -1232,10 +1320,24 @@ class ReportManager:
         # The persistent index supplies ordering. Rebuild one sealed record at
         # a time instead of retaining every expanded business view in memory.
         for path in self.executions_root.glob(pattern):
+            if path.parent.name.startswith("."):
+                continue
             try:
                 manifest = json.loads(path.read_text(encoding="utf-8"))
                 summary = json.loads((path.parent / SUMMARY_PATH).read_text(encoding="utf-8"))
-            except (OSError, ValueError, KeyError):
+                if manifest.get("test_id") != path.parent.name:
+                    raise ValueError("execution directory mismatch")
+                if not {"sample_id", "test_id", "execution_uuid"} <= manifest.keys():
+                    raise ValueError("incomplete execution manifest")
+                if manifest.get("timestamp_provenance") != "missing" and not {"started_at", "ended_at"} <= manifest.keys():
+                    raise ValueError("missing timestamps")
+                if not isinstance(summary.get("verdict"), dict) or not summary["verdict"].get("status"):
+                    raise ValueError("incomplete analysis")
+                if summary.get("factory_quality") and not {"status", "reason"} <= summary["factory_quality"].keys():
+                    raise ValueError("incomplete screening")
+            except (ValueError, KeyError, AttributeError, TypeError, FileNotFoundError) as exc:
+                import logging
+                logging.getLogger(__name__).warning("history record unavailable %s (%s)", path.parent.name, type(exc).__name__)
                 continue
             item = {
                 **domain_metadata(manifest),
@@ -1269,13 +1371,14 @@ class ReportManager:
                 item['local_correction_error'] = str(exc)
             yield item
 
-    def write_ledger(self, items: list[dict[str, Any]]) -> Path:
+    def write_ledger(self, items: list[dict[str, Any]] | None) -> Path:
         """Caller holds evidence_lock so multi-window refreshes cannot regress."""
         target = self.executions_root / "执行台账.csv"
         descriptor, temporary = tempfile.mkstemp(prefix=".ledger-", dir=self.executions_root)
         try:
             with os.fdopen(descriptor, "wb") as stream:
-                for chunk in history_csv(items):
+                chunks = history_csv(items) if items is not None else self.history_index.ledger_chunks()
+                for chunk in chunks:
                     stream.write(chunk)
                 stream.flush()
                 os.fsync(stream.fileno())
@@ -1362,7 +1465,7 @@ class ReportManager:
             "calibration_version",
             "test_name", "actual_object", "origin", "machine_status", "timestamp_provenance",
             "acceptance", "history_declared_context", "history_context_sha256",
-            "preparation", "run_request", "motion_completion", "terminal_fault", "factory_quality_policy",
+            "preparation", "run_request", "motion_completion", "terminal_fault", "factory_quality_policy", "observation_quality", "rp_measurements",
         }
         return {
             key: value

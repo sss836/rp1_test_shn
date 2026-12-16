@@ -9,9 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator, 
 
 class MotorOverride(BaseModel):
     index: int = Field(ge=0)
-    motor_id: int = Field(ge=0)
+    motor_id: int = Field(ge=0, strict=True)
     motor_type: str = Field(min_length=1)
-    motor_model: int = Field(ge=0)
+    motor_model: int = Field(ge=0, strict=True)
     zero_offset: float
     kp: float = Field(ge=0.0)
     kd: float = Field(ge=0.0)
@@ -48,7 +48,48 @@ class CanBusBinding(BaseModel):
         return self
 
 
+class ChainOptions(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    motor_type: Literal["LRO", "RP"]
+    simulated_ids: list[int] | None = Field(None, max_length=7)
+
+
+class RpZeroRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    action: Literal["read", "submit", "recheck", "history"]
+    revision: str = Field(min_length=1, max_length=128)
+    # Only the server's active station decides whether an assembly SN is required.
+    robot_id: str = Field(default="", max_length=200, pattern=r"^[^\x00-\x1f\x7f]*$")
+    pending_versions: dict[str, int] = Field(default_factory=dict, max_length=7)
+    indices: list[int] = Field(min_length=1, max_length=32)
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    confirmed: bool = False
+    power_cycle_confirmed: bool = False
+
+
+class ChainAction(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+    action: Literal["scan", "select", "rescan", "discover", "enable", "zero", "move"]
+    revision: str = Field(min_length=1, max_length=128)
+    rows: list[dict] = Field(default_factory=list, max_length=7)
+    wired_ids: list[int] = Field(default_factory=list, max_length=7)
+    ids: list[int] = Field(default_factory=list, max_length=7)
+    targets_deg: list[float] = Field(default_factory=list, max_length=7)
+    speed_deg_s: float = Field(5.0, ge=0.1, le=30)
+    confirmed: bool = False
+
+
 class ConfigureRequest(BaseModel):
+    chain: ChainOptions | None = None
+
+    @model_validator(mode="after")
+    def check_chain(self):
+        if self.limb == "motor_chain" or self.chain is not None:
+            if (self.limb != "motor_chain" or self.chain is None or self.config_path != "motor_chain"
+                    or len(self.bus_bindings or []) != 1 or self.motor_overrides is not None):
+                raise ValueError("串联测试须使用独立的单总线扫描配置")
+        return self
+
     config_path: str = Field(min_length=1)
     limb: str = Field(min_length=1)
     backend: Literal["motors_py", "fake"] = "motors_py"
@@ -167,7 +208,15 @@ class ZeroPrepareRequest(BaseModel):
     motor_index: int = Field(ge=0)
 
 
+class ZeroAssembly(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+    robot_id: str = Field(min_length=1, max_length=200, pattern=r"^[^\x00-\x1f\x7f]+$")
+    revision: str = Field(min_length=1, max_length=128)
+    request_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+
+
 class ZeroMotorRequest(BaseModel):
+    assembly: ZeroAssembly | None = None
     motor_index: int = Field(ge=0)
 
 
@@ -192,6 +241,10 @@ class ExecutionActionRequest(BaseModel):
         max_length=255,
         pattern=r"^[A-Za-z0-9._-]+$",
     )
+    expected_operator: str = Field(default="", max_length=255)
+    expected_session: str = Field(default="", max_length=64)
+    expected_bench: str = Field(default="", max_length=64)
+    record_version: str = Field(default="", max_length=64)
     reason: str = Field(default="", max_length=300)
     verified_status: str = Field(default="", max_length=16)
     operator_summary: str = Field(default="", max_length=500)

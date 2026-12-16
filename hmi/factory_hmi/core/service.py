@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import json
+import hashlib
 import math
 import re
 import shutil
@@ -279,15 +280,31 @@ class FactoryService:
         bus_bindings: Sequence[Mapping[str, Any]] | None = None,
         motor_overrides: Sequence[Mapping[str, Any]] | None = None,
         station_config: StationConfig | None = None,
+        chain: dict | None = None,
+        replacing_chain: FactoryController | None = None,
     ) -> dict[str, Any]:
         self._require_recording_closed()
         self._require_protective_damping_released()
         backend = backend.strip().lower()
         if backend not in {"motors_py", "fake"}:
             raise ValueError("backend must be motors_py or fake")
-        path = Path(config_path).expanduser().resolve(strict=True)
+        is_chain = limb == "motor_chain"
+        if is_chain:
+            from .chain_session import scan_config
+            if replacing_chain is None:
+                if self._controller is not None:
+                    raise RuntimeError("请先清除已配置的模块，串联测试不能替换当前工位")
+                station_config = scan_config(backend, bus_bindings, chain)
+            path = None
+        else:
+            path = Path(config_path).expanduser().resolve(strict=True)
         with self._lock:
-            if self._controller is not None:
+            if replacing_chain is not None:
+                if (not is_chain or replacing_chain is not self._controller
+                        or replacing_chain.config.limb != "motor_chain" or replacing_chain.backend.connected
+                        or tuple(bus_bindings or []) != self._can_bindings or self._backend_name != backend):
+                    raise RuntimeError("串联测试上下文已改变，请重新接入")
+            elif self._controller is not None:
                 state = self._controller.state
                 if state is not StationState.DISCONNECTED:
                     raise RuntimeError(
@@ -304,7 +321,7 @@ class FactoryService:
                     bus_bindings=bus_bindings,
                     motor_overrides=motor_overrides,
                 )
-            elif not isinstance(station_config, StationConfig) or station_config.limb != require_supported_limb(limb):
+            elif not isinstance(station_config, StationConfig) or station_config.limb != (limb if is_chain else require_supported_limb(limb)):
                 raise ValueError("station configuration does not match the requested module")
             can_interfaces = tuple(
                 sorted(
@@ -344,7 +361,7 @@ class FactoryService:
                             f"reused CAN interface {interface} must use identical timing"
                         )
             if backend == "fake":
-                initial = motor_default_positions(
+                initial = np.zeros(len(station_config.entries)) if is_chain else motor_default_positions(
                     station_config.raw,
                     station_config.limb,
                 )
@@ -358,6 +375,9 @@ class FactoryService:
                     station_config=station_config,
                     local_evidence=read_local_legacy_evidence(os.environ.get("RP1_HMI_STATE_ROOT")),
                 )
+            if any(e.motor_type == "RP" for e in station_config.entries):
+                from .rp_zero import ZeroJournal
+                motor_backend.rp_journal = ZeroJournal(self.report_manager.data_root, backend)
             self._controller = FactoryController(
                 station_config,
                 motor_backend,
@@ -372,7 +392,9 @@ class FactoryService:
             self._last_stop_reason = None
             self._can_interfaces = can_interfaces
             self._can_bindings = normalized_bindings
-            self._fake_can_connected = False
+            self._chain_probe = None
+            if replacing_chain is None:
+                self._fake_can_connected = False
             self._module_preflight.clear()
             if backend == "motors_py":
                 from factory_hmi.limit_replay_assets import PRESET_KEYS
@@ -380,6 +402,16 @@ class FactoryService:
                     # Optional warm-up while drives are still disconnected.
                     self._module_preflight.warm(station_config, self._config_revision)
             return self.snapshot()
+
+    @_open_service_operation
+    def rp_zero(self, data):
+        from .rp_zero import run
+        return run(self, data)
+
+    @_open_service_operation
+    def chain_action(self, action, revision, data):
+        from .chain_session import dispatch
+        return dispatch(self, action, revision, data)
 
     @_open_service_operation
     def clear_configuration(self) -> dict[str, Any]:
@@ -392,6 +424,7 @@ class FactoryService:
             if self._can_interfaces:
                 self._disconnect_can_locked("清除工位配置")
             self._module_preflight.clear()
+            self._chain_probe = None
             self._controller = None
             self._zeroing = None
             self._backend_name = None
@@ -701,9 +734,17 @@ class FactoryService:
                     raise RuntimeError("CAN recovery did not restore healthy interfaces")
             return self.snapshot()
 
+    def _require_control_route(self, chain_revision=None):
+        if self.controller.config.limb == "motor_chain":
+            if not chain_revision or self._config_revision != chain_revision or self.controller.config.raw["chain_scan_only"]:
+                raise RuntimeError("请在电机串联测试页核对并接入在线 ID 后操作")
+        elif chain_revision is not None:
+            raise RuntimeError("串联测试配置已更改")
+
     @_open_service_operation
     def connect(self) -> dict[str, Any]:
         """Backward-compatible discovery plus enable operation."""
+        self._require_control_route()
 
         if not self.can_status()["all_up"]:
             self.can_connect()
@@ -711,7 +752,8 @@ class FactoryService:
         return self.enable_motors(physical_estop_confirmed=True)
 
     @_open_service_operation
-    def discover_motors(self) -> dict[str, Any]:
+    def discover_motors(self, *, chain_revision=None) -> dict[str, Any]:
+        self._require_control_route(chain_revision)
         if not self.can_status()["all_up"]:
             raise RuntimeError("connect and validate all CAN interfaces first")
         self.controller.discover_motors()
@@ -721,6 +763,8 @@ class FactoryService:
     def request_motor_version_refresh(self) -> dict[str, Any]:
         controller = self.controller
         self.maintenance_ready(allow_version_refresh=True)
+        if controller.config.limb == "motor_chain" and controller.config.entries[0].motor_type == "RP":
+            raise ValueError("RP 串联测试请返回扫描，核对总线全部电机")
         if not controller.backend.connected:
             controller.discover_motors()
         if not controller.snapshot()["station"]["motors_discovered"]:
@@ -736,13 +780,18 @@ class FactoryService:
         self,
         *,
         physical_estop_confirmed: bool,
+        chain_revision: str | None = None,
     ) -> dict[str, Any]:
+        self._require_control_route(chain_revision)
         if not physical_estop_confirmed:
             raise RuntimeError(
                 "physical emergency-stop and safety circuit confirmation is required"
             )
         controller = self.controller
         was_enabled = controller.backend.motors_enabled
+        # A pending RP verification is not a failed hardware enable. Keep
+        # the read-only connection open for rechecking the same axes.
+        controller.backend.check_rp_zero_pending()
         try:
             controller.enable_motors()
         except MotorProtocolPending:
@@ -1053,7 +1102,8 @@ class FactoryService:
                 task.cancel()
             return self.snapshot()
         controller = self.controller
-        controller.disable_motors()
+        if not controller.config.raw.get("chain_scan_only"):
+            controller.disable_motors()
         return self.snapshot()
 
     def disconnect(self) -> dict[str, Any]:
@@ -1063,6 +1113,7 @@ class FactoryService:
         controller = self.controller
         controller.disconnect()
         with self._lock:
+            self._chain_probe = None
             self._zeroing = None
         return self.snapshot()
 
@@ -1088,6 +1139,7 @@ class FactoryService:
 
     @_open_service_operation
     def arm(self) -> dict[str, Any]:
+        self._require_control_route()
         self.controller.arm()
         return self.snapshot()
 
@@ -1200,22 +1252,6 @@ class FactoryService:
             observation=check_observation_requirements(requirements,controller.telemetry_hub.capabilities())
             if not observation["admitted"]:raise ValueError("配方观测能力不足："+"；".join(observation["reasons"]))
         if record:
-            reserve = int(os.environ.get("RP1_FACTORY_RECORD_RESERVE_BYTES", str(512 * 1024**2)))
-            if reserve < 0:
-                raise ValueError("record reserve bytes cannot be negative")
-            if shutil.disk_usage(self.record_root).free < reserve:
-                raise RuntimeError("recording disk free space below configured reserve")
-            from .recording.policy import capacity_budget, freeze_policy
-            from scripts.log_motor_telemetry import csv_fieldnames
-            duration_s = (float(duration_hours)*3600 if duration_hours else
-                controller.trajectory.duration_s / speed * (cycles or 1) if not loop or cycles else 7*24*3600)
-            row_bound = max(128, len(csv_fieldnames(controller.config.entries))*26)
-            capacity = capacity_budget(row_bytes=row_bound, rate_hz=record_rate_hz,
-                duration_s=max(.05,duration_s), free_bytes=shutil.disk_usage(self.record_root).free,
-                reserve_bytes=reserve, log_bytes=math.ceil(duration_s)*128)
-            if not capacity["admitted"]:
-                raise RuntimeError(f"记录容量不足：需要 {capacity['required_bytes']} 字节，可用 {capacity['free_bytes']} 字节；未删除已有记录")
-            recording_policy = freeze_policy(purpose="production" if domain["data_domain"] == "FACTORY" else "development", recipe=selected_case)
             started_at = datetime.now(timezone.utc)
             resolved_test_case = test_case_id or controller.config.limb
             if domain["data_domain"] == "FACTORY" and not resolved_sample.strip():
@@ -1271,6 +1307,23 @@ class FactoryService:
             effective_test_id = safe_test_id
             if not safe_test_id:
                 raise ValueError("test_id does not contain a usable filename")
+            reserve = int(os.environ.get("RP1_FACTORY_RECORD_RESERVE_BYTES", str(512 * 1024**2)))
+            if reserve < 0:
+                raise ValueError("record reserve bytes cannot be negative")
+            if shutil.disk_usage(self.record_root).free < reserve:
+                raise RuntimeError("recording disk free space below configured reserve")
+            from .recording.policy import capacity_budget, freeze_policy
+            from scripts.log_motor_telemetry import csv_fieldnames
+            duration_s = (float(duration_hours)*3600 if duration_hours else
+                controller.trajectory.duration_s / speed * (cycles or 1) if not loop or cycles else 7*24*3600)
+            row_bound = max(128, len(csv_fieldnames(controller.config.entries))*26)
+            capacity = capacity_budget(row_bytes=row_bound, rate_hz=record_rate_hz,
+                duration_s=max(.05,duration_s), free_bytes=shutil.disk_usage(self.record_root).free,
+                reserve_bytes=reserve, log_bytes=math.ceil(duration_s)*128)
+            if not capacity["admitted"]:
+                raise RuntimeError(f"记录容量不足：按 {duration_s/3600:.2f} 小时、{record_rate_hz:g} Hz 估算，"
+                                   f"需要 {capacity['required_bytes']/1024**3:.2f} GiB，可用 {capacity['free_bytes']/1024**3:.2f} GiB；未删除已有记录")
+            recording_policy = freeze_policy(purpose="production" if domain["data_domain"] == "FACTORY" else "development", recipe=selected_case)
             record_path = self.record_root / f"{safe_test_id}.csv"
             if record_path.exists() or record_path.with_suffix(".context.json").exists():
                 raise ValueError("记录编号已存在，不能覆盖之前的记录。")
@@ -1447,7 +1500,9 @@ class FactoryService:
         *,
         targets_deg: Sequence[float],
         speed_deg_s: float,
+        chain_revision: str | None = None,
     ) -> dict[str, Any]:
+        self._require_control_route(chain_revision)
         controller = self.controller
         if len(targets_deg) != len(controller.config.entries):
             raise ValueError(
@@ -1500,7 +1555,8 @@ class FactoryService:
         page = self.report_manager.history_index.page(limit=min(limit or 500, 500), offset=offset,
             start_at=start_at, end_at=end_at, sn=sn, data_domain=data_domain, bench=bench)
         self._annotate_execution_history(page["items"])
-        return {**page, "ledger_path": str(self.report_manager.executions_root / "执行台账.csv"), "ledger_error": ""}
+        from .report_jobs import report_progress
+        return {**page, "report_progress": report_progress(self.report_manager.data_root), "ledger_path": str(self.report_manager.executions_root / "执行台账.csv"), "ledger_error": ""}
 
     def iter_execution_history(self, **filters):
         cursor = None
@@ -1519,6 +1575,12 @@ class FactoryService:
                 {
                     "sync_state": queued.state if queued else "local_completed",
                     "sync_error": queued.last_error if queued else "",
+                    "queued": queued is not None,
+                    "_submission_owner": queued.submission_owner if queued else "",
+                    "failure_kind": queued.failure_kind if queued else "",
+                    "next_attempt_at": queued.next_attempt_at if queued else None,
+                    "submission_revision": queued.submission_revision if queued else 0,
+                    "upload_offset": queued.next_chunk_index if queued else 0,
                     "review_reason": queued.review_reason if queued else "",
                     "submission_id": queued.submission_id if queued else "",
                     "execution_code": (
@@ -1560,6 +1622,25 @@ class FactoryService:
         queued = self.outbox.get_by_test_id(test_id)
         if queued and isinstance(queued.manifest.get("central_analysis"), Mapping):
             summary["central_analysis"] = dict(queued.manifest["central_analysis"])
+        manifest = self.report_manager.manifest(test_id)
+        directory = self.report_manager.execution_dir(test_id) / "analysis"
+        revision = max((int(p.stem.split(".v")[-1]) for p in directory.glob("operator_review.v*.json")), default=0)
+        context = {
+            "test_id": test_id, "execution_uuid": str(manifest["execution_uuid"]),
+            "sample_id": str(manifest.get("sample_id") or ""),
+            "origin": str(manifest.get("origin") or ""),
+            "machine_status": str(manifest.get("machine_status") or "unknown"),
+            "review_revision": revision,
+            "submission_revision": queued.submission_revision if queued else 0,
+            "queue_state": queued.state if queued else "",
+        }
+        observations = self.report_manager.observation_details(test_id, manifest)
+        if observations:
+            summary["local_observations"] = observations
+        context["record_version"] = hashlib.sha256(json.dumps(
+            [context, summary, self.report_manager.local_correction_store(test_id).state()],
+            sort_keys=True, ensure_ascii=False, default=str).encode()).hexdigest()
+        summary["review_context"] = context
         return summary
 
     def execution_analysis_versions(self, test_id: str) -> dict[str, Any]:
@@ -1587,8 +1668,22 @@ class FactoryService:
         verified_status: str = "",
         operator_summary: str = "",
         review: Mapping[str, Any] | None = None,
+        *, submission_owner: str = "", record_version: str = "",
     ) -> dict[str, Any]:
+        # Serialize the version check and review append across windows/processes.
+        with self.report_manager.evidence_lock():
+            if submission_owner:
+                current = self.execution_summary(test_id)["review_context"]
+                if not record_version or current["record_version"] != record_version:
+                    raise ValueError("执行记录或核实版本已变化，请刷新后重新确认")
+                if current["queue_state"] not in {"", "rejected", "needs_verification"}:
+                    raise ValueError("记录已有归档任务，请先核对回执")
+            return self._submit_verified(test_id, reason, review, submission_owner)
+
+    def _submit_verified(self, test_id, reason, review, submission_owner):
         queued = self.outbox.get_by_test_id(test_id)
+        if queued and queued.submission_owner and submission_owner and queued.submission_owner != submission_owner:
+            raise ValueError("请原提交账号重新核实")
         if queued and queued.state in {"approved", "uploaded", "pending_review", "archived", "awaiting_classification", "processing_failed"}:
             return queued.to_dict()
         if not review:
@@ -1603,9 +1698,9 @@ class FactoryService:
             if previous.get("transport") != "history_import":
                 raise ValueError("旧历史记录已有冻结归档请求，请先在平台核对回执；不能改写旧请求或把缺失运行事实重新送审")
         # Evidence validation precedes all review/version writes.
-        self.report_manager.validate(test_id)
+        # _write_operator_review validates the original seal under the same lock.
         central_analysis = queued.manifest.get("central_analysis") if queued else None
-        review_path = self.report_manager.write_operator_review(test_id, review, central_analysis=central_analysis)
+        review_path = self.report_manager._write_operator_review(test_id, review, central_analysis=central_analysis)
         verified = json.loads(review_path.read_text(encoding="utf-8"))
         manifest = dict(self.report_manager.manifest(test_id))
         raw_path = self.report_manager.execution_dir(test_id) / "telemetry/raw.csv"
@@ -1618,16 +1713,17 @@ class FactoryService:
             submission_reason=str(reason or verified["submission_reason"]).strip()[:300])
         if central_analysis:
             manifest["central_analysis"] = central_analysis
-        item = self.outbox.enqueue(
-            manifest,
-            self.report_manager.bundle_path(test_id),
-        )
+        frozen_payload = ""
         if queued and queued.submission_payload:
             frozen = json.loads(queued.submission_payload)
             if "create" in frozen and queued.manifest.get("archive_protocol") == "reliability_v1_csv":
-                item = self.outbox.update(item.execution_uuid, submission_payload=json.dumps(
-                    {**{key: frozen[key] for key in ("create", "transport", "archive_binding") if key in frozen}, "review": verified}, ensure_ascii=False, sort_keys=True))
-        return item.to_dict()
+                frozen_payload = json.dumps(
+                    {**{key: frozen[key] for key in ("create", "transport", "archive_binding") if key in frozen}, "review": verified},
+                    ensure_ascii=False, sort_keys=True)
+        return self.outbox.enqueue(
+            manifest, self.report_manager.bundle_path(test_id),
+            submission_owner=submission_owner, submission_payload=frozen_payload,
+        ).to_dict()
 
     def retry_submission(self, test_id: str) -> dict[str, Any]:
         item = self.outbox.get_by_test_id(test_id)
@@ -1717,20 +1813,29 @@ class FactoryService:
             if not self.report_manager.history_index.initialized():
                 self.report_manager.rebuild_history_index()
             from .recording.segments import recover_checkpoint
-            inspected=0
-            for checkpoint in self.record_root.glob("*.checkpoint.json"):
-                source=checkpoint.with_name(checkpoint.name.removesuffix(".checkpoint.json")+".csv")
-                if source.with_suffix(".segments.json").exists():continue
-                inspected+=1
-                if inspected>100:
-                    self._report_errors["partial-recovery-budget"]="未完成记录超过本次恢复预算，请分批检查；原始文件均保留"
+            inspected = 0
+            for checkpoint in sorted(self.record_root.glob("*.checkpoint.json")):
+                source = checkpoint.with_name(checkpoint.name.removesuffix(".checkpoint.json") + ".csv")
+                if source.with_suffix(".segments.json").exists():
+                    continue
+                event = source.with_suffix(".recovery.json")
+                if event.exists():
+                    self._report_errors[source.stem] = "已保存恢复说明，未封段尾部需人工核实"
+                    continue
+                if inspected >= 100:
+                    self._report_errors["partial-recovery-budget"] = "未完成记录超过本次恢复预算，请分批检查；原始文件均保留"
                     break
-                event=source.with_suffix(".recovery.json")
-                if not event.exists():
-                    recovered=recover_checkpoint(source)
-                    from .report import _write_fsynced,_json_bytes
-                    _write_fsynced(event,_json_bytes(recovered))
-                self._report_errors[source.stem]="记录存在未封段尾部；已保留原件和确认持久前缀，需核实，未自动续测"
+                try:
+                    if checkpoint.is_symlink() or checkpoint.stat().st_size > 1024 * 1024:
+                        raise ValueError("invalid checkpoint")
+                    recovered = recover_checkpoint(source)
+                    from .report import _write_fsynced, _json_bytes
+                    _write_fsynced(event, _json_bytes(recovered))
+                except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:
+                    self._report_errors[source.stem] = f"本条检查点不可恢复（{type(exc).__name__}），原件保留，请核查"
+                    continue
+                inspected += 1
+                self._report_errors[source.stem] = "记录存在未封段尾部；已保留原件和确认持久前缀，需核实，未自动续测"
             from .report_jobs import recover_report_jobs
             for result in recover_report_jobs(self.report_manager.data_root):
                 if result["state"] == "failed":
@@ -1783,6 +1888,10 @@ class FactoryService:
                 context["motion_completion"] = {key: completion[key] for key in fields if key in completion}
             if isinstance(fault, Mapping):
                 context["terminal_fault"] = dict(fault)
+            if isinstance(playback, Mapping):
+                observation = (playback.get("recording") or {}).get("observation_quality")
+                if observation:
+                    context["observation_quality"] = observation
             if isinstance(playback, Mapping) and playback.get("test_started_at"):
                 context["preparation"] = {"requested_at": context.get("started_at"),
                     "first_frame_approach": (completion or {}).get("approach"),
@@ -1837,6 +1946,7 @@ class FactoryService:
 
     @_open_service_operation
     def reset_motor_fault(self) -> dict[str, Any]:
+        self._require_control_route()
         if not self.can_status()["all_up"]:
             raise RuntimeError("connect and validate CAN before resetting motor faults")
         self.controller.reset_motor_fault()
@@ -1857,32 +1967,32 @@ class FactoryService:
         if controller.state in {StationState.RUNNING, StationState.PAUSED}:
             controller.stop()
         controller.disconnect()
+        self._chain_probe = None
         return self.snapshot()
 
     emergency_disable = disable
 
     @_open_service_operation
-    def zero_motor(self, motor_index: int) -> dict[str, Any]:
-        result = self.controller.zero_motors([int(motor_index)])
-        return {
-            **result,
-            "snapshot": self.snapshot(),
-        }
+    def zero_motor(self, motor_index: int, *, assembly=None) -> dict[str, Any]:
+        return self._zero_assembly([int(motor_index)], assembly)
 
     @_open_service_operation
-    def zero_all_motors(self) -> dict[str, Any]:
-        controller = self.controller
-        result = controller.zero_motors(
-            list(range(len(controller.config.entries)))
-        )
-        return {
-            **result,
-            "snapshot": self.snapshot(),
-        }
+    def zero_all_motors(self, *, assembly=None) -> dict[str, Any]:
+        return self._zero_assembly(list(range(len(self.controller.config.entries))), assembly)
+
+    def _zero_assembly(self, indices, assembly):
+        self._require_control_route()
+        from .assembly_zero import zero_and_record
+        result = zero_and_record(self, indices, assembly)
+        return {**result, "snapshot": self.snapshot()}
 
     @_open_service_operation
     def zero_prepare(self, motor_index: int) -> dict[str, Any]:
         controller = self.controller
+        if controller.config.limb == "motor_chain":
+            raise RuntimeError("串联电机请通过测试页按 ID 核对后标零")
+        if controller.config.entries[int(motor_index)].motor_type == "RP":
+            raise ValueError("RP 无可验证的失能及标零回执，本次未进入标零")
         with self._lock:
             if self._zeroing is not None and self._zeroing.state.value == "reading":
                 if self._zeroing.current_index == int(motor_index):
@@ -1940,11 +2050,15 @@ class FactoryService:
         return tuple(t for t in (self._maintenance, self._parameters) if t is not None)
 
     def maintenance_targets(self):
+        if self.controller.config.raw.get("chain_scan_only"):
+            raise RuntimeError("只读探测期间不能打开维护，请先接入所选电机")
         from .motor_maintenance import effective_targets
         return effective_targets(self.controller.config)
 
     def maintenance_ready(self, *, allow_version_refresh=False):
         self._require_open()
+        if self.controller.config.raw.get("chain_scan_only"):
+            raise RuntimeError("只读扫描不允许写入或进入维护")
         controller = self.controller
         value = controller.snapshot()
         playback = value.get("playback") or {}
@@ -2045,6 +2159,9 @@ class FactoryService:
                 playback["execution_uuid"] = identity.get("execution_uuid", "")
                 playback.update({key: identity.get(key, "") for key in ("data_domain", "data_domain_source", "serial_number", "bench_id", "operator_id")})
             snapshot["config_revision"] = self._config_revision
+            if self._controller.config.limb == "motor_chain":
+                from .chain_session import chain_info
+                snapshot["chain"] = chain_info(self._controller.config)
             snapshot["platform"] = {
                 key: identity.get(key, "")
                 for key in (
@@ -2065,6 +2182,7 @@ class FactoryService:
                     "bus": entry.interface,
                     "motor_type": entry.motor_type,
                     "motor_model": int(entry.motor_model),
+                    "zero_offset": float(entry.zero_offset),
                 }
                 for entry in self._controller.config.entries
             ]

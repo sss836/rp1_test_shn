@@ -171,7 +171,7 @@ def test_old_index_payload_is_upgraded_once_from_sealed_records(service):
     assert all(p.read_bytes() == raw for p,raw in before.items())
     # Subsequent opens reuse the current view, rather than rescanning raw CSV.
     with restarted.history_index.connect() as db:
-        assert db.execute("SELECT v FROM metadata WHERE k='view_version'").fetchone()[0] == 'local-business-v2'
+        assert db.execute("SELECT v FROM metadata WHERE k='view_version'").fetchone()[0] == restarted.history_index.VIEW_VERSION == 'local-business-v4'
 
 
 def test_history_rebuild_yields_one_expanded_record_before_reading_the_next(service, monkeypatch):

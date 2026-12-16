@@ -10,6 +10,7 @@ CSV_METRIC_COLUMNS = {
  'estimated_torque_nm':'estimated_torque_nm','torque_kt_nm_a':'torque_kt_nm_a',
  'torque_nm':'torque_nm','temperature_c':'temp_c','bus_voltage_v':'bus_voltage_v',
  'bus_current_a':'bus_current_a','iq_current_a':'iq_current_a',
+ 'motor_current_a':'motor_current_a','mos_temperature_c':'mos_temperature_c',
  'error_id':'error_id','feedback_age_s':'feedback_age_s',
 }
 

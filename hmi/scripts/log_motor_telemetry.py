@@ -126,6 +126,8 @@ class MotorSample:
     torque_is_estimated: bool = False
     torque_kt_nm_a: float = float("nan")
     torque_source: str = "drive_reported"
+    motor_current_a: float = float("nan")
+    mos_temperature_c: float = float("nan")
 
 
 class ControllerHeartbeat:
@@ -231,13 +233,26 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
-def read_motor_samples(motors, *, cmd_pos: list[float] | None = None) -> list[MotorSample]:
+def read_motor_samples(motors, *, entries=None, cmd_pos: list[float] | None = None) -> list[MotorSample]:
     samples: list[MotorSample] = []
     for index, motor in enumerate(motors):
         if cmd_pos is not None:
             cmd = float(cmd_pos[index])
         else:
             cmd = _read_motor_cmd_pos(motor)
+        if entries is not None and entries[index].motor_type.upper() == "RP":
+            frame = motor.get_rp_feedback_observation()
+            pos = speed = current = temp = mos_temp = math.nan
+            error = 0
+            if frame is not None:
+                _, _, pos, speed, current, temp, mos_temp, error = frame
+            samples.append(MotorSample(
+                pos_rad=pos, cmd_pos_rad=cmd, spd_rad_s=speed, temp_c=temp,
+                error_id=error, fault_code_available=frame is not None,
+                torque_nm=math.nan, torque_source="rp_current_only",
+                motor_current_a=current, mos_temperature_c=mos_temp,
+            ))
+            continue
         get_profile = getattr(motor, "get_lro_protocol_profile", None)
         profile = get_profile() if get_profile is not None else None
         v103 = profile == "v1.03"
@@ -272,18 +287,15 @@ def csv_fieldnames(entries: list[MotorEntry]) -> list[str]:
     fields = ["time_s", "sample"]
     for entry in entries:
         prefix = entry.joint_name
-        fields.extend(
-            [
-                f"{prefix}_cmd_pos_rad",
-                f"{prefix}_pos_rad",
-                f"{prefix}_spd_rad_s",
-                f"{prefix}_torque_nm",
-                f"{prefix}_temp_c",
-                f"{prefix}_error_id",
-                f"{prefix}_bus_voltage_v",
-                f"{prefix}_bus_current_a",
-            ]
-        )
+        fields.extend([f"{prefix}_cmd_pos_rad", f"{prefix}_pos_rad", f"{prefix}_spd_rad_s"])
+        if entry.motor_type.upper() == "RP":
+            # Only include supported channels. The archive correctly treats
+            # empty numeric cells as missing observations.
+            fields.extend([f"{prefix}_temp_c", f"{prefix}_error_id",
+                           f"{prefix}_motor_current_a", f"{prefix}_mos_temperature_c"])
+            continue
+        fields.extend([f"{prefix}_torque_nm", f"{prefix}_temp_c", f"{prefix}_error_id",
+                       f"{prefix}_bus_voltage_v", f"{prefix}_bus_current_a"])
         if entry.lro_protocol_profile == "v1.03" or (entry.motor_type.upper() == "LRO" and entry.lro_protocol is None):
             fields.extend([f"{prefix}_iq_current_a", f"{prefix}_drive_enabled", f"{prefix}_feedback_header", f"{prefix}_estimated_torque_nm", f"{prefix}_torque_kt_nm_a", f"{prefix}_torque_is_estimated"])
     return fields
@@ -307,6 +319,12 @@ def sample_row(
         row[f"{prefix}_cmd_pos_rad"] = item.cmd_pos_rad
         row[f"{prefix}_pos_rad"] = item.pos_rad
         row[f"{prefix}_spd_rad_s"] = item.spd_rad_s
+        if entry.motor_type.upper() == "RP":
+            row[f"{prefix}_temp_c"] = item.temp_c
+            row[f"{prefix}_error_id"] = item.error_id if item.fault_code_available else None
+            row[f"{prefix}_motor_current_a"] = item.motor_current_a
+            row[f"{prefix}_mos_temperature_c"] = item.mos_temperature_c
+            continue
         # Keep legacy column semantics: derived 109 torque has an explicitly
         # named column, alongside original Iq and the actual Kt used per row.
         row[f"{prefix}_torque_nm"] = float("nan") if item.torque_is_estimated else item.torque_nm
@@ -382,6 +400,8 @@ def motor_error_label(error_id: int, profile: str | None = "legacy") -> str:
 def load_text(sample: MotorSample) -> str:
     if math.isfinite(sample.torque_nm):
         return f"torque={sample.torque_nm:+.2f}Nm"
+    if math.isfinite(sample.motor_current_a):
+        return f"motor_current={sample.motor_current_a:+.2f}A"
     if math.isfinite(sample.iq_current_a):
         return f"iq_current={sample.iq_current_a:+.2f}A"
     return "load=unavailable"
@@ -549,7 +569,7 @@ def collect_and_log(
                 speed=playback_speed,
             )
 
-        samples = read_motor_samples(motors, cmd_pos=cmd_pos)
+        samples = read_motor_samples(motors, entries=entries, cmd_pos=cmd_pos)
         writer.writerow(
             sample_row(
                 entries,
@@ -687,6 +707,8 @@ def samples_to_line_protocol(
             ("estimated_torque_nm" if item.torque_is_estimated else "torque_nm", item.torque_nm),
             ("torque_kt_nm_a", item.torque_kt_nm_a),
             ("iq_current_a", item.iq_current_a),
+            ("motor_current_a", item.motor_current_a),
+            ("mos_temperature_c", item.mos_temperature_c),
             ("temp_c", item.temp_c),
             ("bus_voltage_v", item.bus_voltage_v),
             ("bus_current_a", item.bus_current_a),
@@ -694,7 +716,8 @@ def samples_to_line_protocol(
             formatted = _lp_format_float(value)
             if formatted is not None:
                 fields.append(f"{name}={formatted}")
-        fields.append(f"error_id={int(item.error_id)}i")
+        if item.fault_code_available:
+            fields.append(f"error_id={int(item.error_id)}i")
         if not fields:
             continue
         lines.append(
@@ -975,6 +998,10 @@ class MotorTelemetryRecorder:
         self._closed = threading.Event()
         self._csv_ready = threading.Event()
         self._health_lock = threading.Lock()
+        self.observations = None
+        if self.local_only:
+            from factory_hmi.core.recording.observations import ObservationQuality
+            self.observations = ObservationQuality(self.entries)
         self._last_write = 0.0
         self._next_space_check = 0.0
         self.reserve_bytes = int(os.environ.get("RP1_FACTORY_RECORD_RESERVE_BYTES", str(512 * 1024**2)))
@@ -1306,6 +1333,8 @@ class MotorTelemetryRecorder:
             if self.sample_provider is not None:
                 samples = list(self.sample_provider())
                 if len(samples) != len(self.entries):
+                    if self.observations:
+                        self.observations.missing()
                     sleep_s = period - (time.monotonic() - loop_start)
                     if sleep_s > 0.0:
                         self._stop.wait(sleep_s)
@@ -1314,7 +1343,7 @@ class MotorTelemetryRecorder:
                 cmd_pos = None
                 if self.get_cmd_pos is not None:
                     cmd_pos = [float(value) for value in self.get_cmd_pos()]
-                samples = read_motor_samples(self.motors, cmd_pos=cmd_pos)
+                samples = read_motor_samples(self.motors, entries=self.entries, cmd_pos=cmd_pos)
             elapsed = loop_start - start
             self._writer.writerow(
                 sample_row(
@@ -1325,6 +1354,8 @@ class MotorTelemetryRecorder:
                 )
             )
             self._last_write = time.monotonic()
+            if self.observations:
+                self.observations.observe(samples, elapsed)
             if self._influx is not None:
                 self._influx.maybe_enqueue(
                     self.entries,

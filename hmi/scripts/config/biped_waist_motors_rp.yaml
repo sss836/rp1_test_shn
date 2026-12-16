@@ -1,0 +1,27 @@
+# RP1 24 轴 · biped_waist · 台架预设，不是实机标定值。
+# 逐关节 Kp/Kd 来自 roboparty_inference 49c7872c · rp1_24dof/configs/default.yaml
+# 型号按 24 轴推定：0=RP_6562，1=RP_8462（RMM8463），2=RP_10062。
+# 零偏 0 和方向 +1 是初始值。真机应用前逐轴核对型号、ID、标定值及工装。
+# 顺序：右髋俯仰 / 右髋侧摆 / 右髋旋转 / 右膝 / 右踝联动 A / 右踝联动 B / 左髋俯仰 / 左髋侧摆 / 左髋旋转 / 左膝 / 左踝联动 A / 左踝联动 B / 腰侧摆 / 腰旋转
+motor_interface: [can0, can1, can0, can1]
+motor_interface_type: [canfd, canfd, canfd, canfd]
+motor_num: [6, 6, 1, 1]
+motor_type: [RP, RP, RP, RP]
+motor_id: [2, 3, 4, 5, 6, 7, 2, 3, 4, 5, 6, 7, 1, 1]
+motor_model: [2, 2, 1, 2, 0, 0, 2, 2, 1, 2, 0, 0, 2, 2]
+motor_zero_offset: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+kp: [120.0, 120.0, 35.0, 120.0, 25.0, 25.0, 120.0, 120.0, 35.0, 120.0, 25.0, 25.0, 120.0, 120.0]
+kd: [7.5, 7.5, 2.5, 7.5, 1.5, 1.5, 7.5, 7.5, 2.5, 7.5, 1.5, 1.5, 7.5, 7.5]
+motor_sign: [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]
+close_chain_motor_idx: [4, 5]
+joint_default_angle: [0.1, 0.0, 0.0, 0.3, -0.2, 0.0, -0.1, 0.0, 0.0, -0.3, -0.2, 0.0, 0.0, 0.0]
+posture_weights: [0.01, 0.01, 0.01, 0.005, 0.015, 0.05, 0.01, 0.01, 0.01, 0.005, 0.015, 0.05, 0.01, 0.01]
+factory_hmi:
+  faults: {undervoltage_v: 42.0}
+fixture_base_z: 0.78
+fixture_slide_down: 0.35
+fixture_slide_up: 0.15
+fixture_fixed_pelvis: false
+fixture_lock_waist: true
+master_id_offset: 0
+rp1_station_limb: biped_waist

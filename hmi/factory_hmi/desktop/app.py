@@ -109,6 +109,9 @@ from factory_hmi.desktop.table_models import (
 from factory_hmi.desktop.quick_page import QuickVerificationPage
 from factory_hmi.desktop.plc_page import PlcCabinetPage
 from factory_hmi.desktop.theme import apply_theme, set_tone
+from factory_hmi.desktop.station_shell import (
+    ContextLabel, NavigationRail, SafetyStrip, style_header_icons,
+)
 from factory_hmi.desktop.update_commands import validated_package_path
 from factory_hmi.plc.faults import cabinet_fault_messages
 from factory_hmi.execution_history import SYNC_LABELS, display_code, instant
@@ -186,6 +189,8 @@ class FactoryMainWindow(QMainWindow):
         "驱动状态",
         "反馈头",
         "实测Kt(N·m/A)",
+        "电机电流(A)",
+        "MOS 温度(°C)",
     )
     ZERO_COLUMNS = (
         "关节",
@@ -281,6 +286,8 @@ class FactoryMainWindow(QMainWindow):
         self._last_plc_fault_snapshot: dict[str, Any] = {}
         self._last_trajectory: dict[str, Any] = {}
         self._config_preview: dict[str, Any] = {}
+        self._preview_generation = 0
+        self._preview_pending = False
         self._available_can: list[dict[str, Any]] = []
         self._compact_layout: bool | None = None
         self._manual_mode_active = False
@@ -293,6 +300,9 @@ class FactoryMainWindow(QMainWindow):
         self._zero_operation_pending = False
         self._execution_history: list[dict[str, Any]] = []
         self._history_generation = 0
+        self._history_inflight = 0
+        self._history_followup = None
+        self._history_stale = False
         self._history_offset = 0
         self._history_total = 0
         self._history_filters: dict[str, str] = {}
@@ -302,6 +312,10 @@ class FactoryMainWindow(QMainWindow):
         self._local_correction_pending = False
         self._local_correction_generation = 0
         self._platform_operator = ""
+        self._platform_session = ""
+        self._platform_generation = 0
+        self._platform_bench = ""
+        self._review_drafts = {}
         self._platform_profiles: list[dict[str, Any]] = []
         self._platform_cases: list[dict[str, Any]] = []
         self._platform_catalog_loaded = False
@@ -339,81 +353,52 @@ class FactoryMainWindow(QMainWindow):
     def _build_ui(self) -> None:
         root = QWidget()
         root.setObjectName("appRoot")
-        root_layout = QVBoxLayout(root)
+        root_layout = QHBoxLayout(root)
         root_layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         root_layout.setContentsMargins(0, 0, 0, 0)
         root_layout.setSpacing(0)
+        workspace = QWidget()
+        workspace.setObjectName("pageWorkspace")
+        panes = QVBoxLayout(workspace)
+        panes.setContentsMargins(0, 0, 0, 0)
+        panes.setSpacing(0)
 
         header = QWidget()
         header.setObjectName("appHeader")
-        header.setFixedHeight(116)
+        header.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         header_layout = QVBoxLayout(header)
-        header_layout.setContentsMargins(22, 8, 22, 8)
-        header_layout.setSpacing(8)
-        header_layout.addLayout(self._build_platform_login_row())
-
-        logo = QLabel()
-        logo.setObjectName("brandLogo")
-        logo_path = Path(__file__).resolve().parent / "assets" / "robo_party_logo.png"
-        logo_pixmap = QPixmap(str(logo_path))
-        if not logo_pixmap.isNull():
-            logo.setPixmap(
-                logo_pixmap.scaled(
-                    122,
-                    40,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
-            )
-        logo.setFixedSize(122, 40)
-        logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        divider = QFrame()
-        divider.setObjectName("headerDivider")
-        divider.setFrameShape(QFrame.Shape.VLine)
-        divider.setFixedHeight(34)
-        title = QLabel("可靠性测试上位机")
-        title.setObjectName("pageTitle")
-        self.header_module_label = QLabel("当前模块：未配置")
-        self.header_module_label.setObjectName("headerContext")
-        self.header_robot_label = QLabel("当前样机：未填写")
-        self.header_robot_label.setObjectName("headerContext")
+        header_layout.setContentsMargins(16, 10, 16, 10)
+        header_layout.setSpacing(0)
+        self.header_module_label = ContextLabel("当前模块：未配置")
+        self.header_robot_label = ContextLabel("当前样机：未填写")
+        self.header_robot_label.setObjectName("sampleContext")
         self.gateway_label = QLabel(f"服务：{self.client.base_url}")
         self.gateway_label.setObjectName("headerMuted")
         self.connection_badge = QLabel("● 网关连接中")
         self.connection_badge.setObjectName("statusWarning")
-        brand_row = QHBoxLayout()
-        brand_row.setSpacing(16)
-        brand_row.addWidget(logo)
-        brand_row.addWidget(divider)
-        brand_row.addWidget(title)
-        brand_row.addSpacing(10)
-        brand_row.addWidget(self.header_module_label)
-        brand_row.addWidget(self.header_robot_label)
-        brand_row.addStretch(1)
-        brand_row.addWidget(self.gateway_label)
-        brand_row.addWidget(self.connection_badge)
-        header_layout.addLayout(brand_row)
-        root_layout.addWidget(header)
+        self.connection_badge.setToolTip(self.gateway_label.text())
+        self.connection_badge.setSizePolicy(QSizePolicy.Policy.Minimum, QSizePolicy.Policy.Fixed)
+        header_layout.addLayout(self._build_platform_login_row())
+        panes.addWidget(header)
+
+        self.emergency_warning = QLabel(
+            "⚠  软件失能不能替代物理急停！出现人员或设备危险时，立即按下物理急停按钮。"
+        )
+        self.emergency_warning.setObjectName("emergencyWarning")
+        self.emergency_warning.setWordWrap(True)
+        self.emergency_warning.setMinimumHeight(36)
+        self.global_fault = QLabel("●  全局故障：等待反馈")
+        self.global_fault.setTextFormat(Qt.TextFormat.PlainText)
+        self.global_fault.setObjectName("faultBarOk")
+        self.global_fault.setWordWrap(True)
+        panes.addWidget(SafetyStrip(self.emergency_warning, self.global_fault))
 
         body = QWidget()
         body.setObjectName("appBody")
         body_layout = QVBoxLayout(body)
-        body_layout.setContentsMargins(24, 14, 24, 12)
-        body_layout.setSpacing(10)
-
-        self.emergency_warning = QLabel(
-            "⚠ 软件失能不能替代物理急停！出现人员或设备危险时，立即按下物理急停按钮。"
-        )
-        self.emergency_warning.setObjectName("emergencyWarning")
-        self.emergency_warning.setMinimumHeight(36)
-        self.emergency_warning.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        body_layout.addWidget(self.emergency_warning)
-
-        self.global_fault = QLabel("●  全局故障：无")
-        self.global_fault.setObjectName("faultBarOk")
-        self.global_fault.setMinimumHeight(32)
-        self.global_fault.setWordWrap(True)
-        body_layout.addWidget(self.global_fault)
+        body_layout.setContentsMargins(16, 12, 16, 10)
+        body_layout.setSpacing(8)
+        panes.addWidget(body, 1)
         self.site_exit_button = QPushButton("现场隔离后退出上位机")
         self.site_exit_button.setObjectName("criticalOutlineButton")
         self.site_exit_button.clicked.connect(self._confirm_site_exit)
@@ -466,21 +451,23 @@ class FactoryMainWindow(QMainWindow):
         for page, label in ((self.imu_page, "IMU 初始化与检查"), (self.dexhand_page, "灵巧手测试")):
             page.changed.connect(self._devices_changed)
             self.tabs.addTab(self._wrap_workspace_page(page, "deviceToolsScroll"), label)
+        from .chain_page import ChainPage
+        self.chain_page = ChainPage(self)
+        self.tabs.addTab(self._wrap_workspace_page(self.chain_page, "chainPageScroll"), "电机串联测试")
         body_layout.addWidget(self.tabs, 1)
 
-        shell = QWidget()
-        shell.setObjectName("pageWorkspace")
-        shell_layout = QHBoxLayout(shell)
-        shell_layout.setContentsMargins(0, 0, 0, 0)
-        shell_layout.setSpacing(0)
-        shell_layout.addWidget(self._build_side_navigation())
-        shell_layout.addWidget(body, 1)
-        root_layout.addWidget(shell, 1)
+        self.navigation = self._build_side_navigation()
+        root_layout.addWidget(self.navigation)
+        root_layout.addWidget(workspace, 1)
         self.setCentralWidget(root)
 
         status = QStatusBar()
         status.setObjectName("appStatusBar")
-        status.setFixedHeight(24)
+        status.setFixedHeight(26)
+        self.platform_identity_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.platform_identity_label.setTextFormat(Qt.TextFormat.PlainText)
+        status.addPermanentWidget(self.gateway_label)
+        status.addPermanentWidget(self.platform_identity_label)
         self._close_status = QLabel(status)
         self._close_status.hide()
         status.addPermanentWidget(self._close_status)
@@ -498,83 +485,43 @@ class FactoryMainWindow(QMainWindow):
         scroll.setWidget(page)
         return scroll
 
-    def _build_side_navigation(self) -> QFrame:
-        navigation = QFrame()
-        navigation.setObjectName("sideNavigation")
-        navigation.setFixedWidth(216)
-        layout = QVBoxLayout(navigation)
-        layout.setContentsMargins(12, 18, 12, 14)
-        layout.setSpacing(6)
-
-        section = QLabel("功能导航")
-        section.setObjectName("navSectionLabel")
-        layout.addWidget(section)
-
+    def _build_side_navigation(self) -> NavigationRail:
         self._nav_group = QButtonGroup(self)
         self._nav_group.setExclusive(True)
-        self._nav_buttons: list[QPushButton] = []
-        entries = (
-            ("样机配置与连接", lambda: self._select_main_page(0)),
-            ("老化测试", lambda: self._select_main_page(1)),
-            ("关节控制", lambda: self._select_main_page(2)),
-            ("PLC 配电柜", lambda: self._select_main_page(3)),
-            ("电机监控", self._show_motor_dialog),
-            ("电机标零", self._show_zero_dialog),
-            ("模块参数", self._show_module_config_dialog),
-        )
-        for index, (label, handler) in enumerate(entries):
-            if index == 4:
-                separator = QFrame()
-                separator.setObjectName("navSeparator")
-                separator.setFrameShape(QFrame.Shape.HLine)
-                layout.addSpacing(8)
-                layout.addWidget(separator)
-                layout.addSpacing(8)
+
+        def add(index, label, handler):
             button = QPushButton(label)
             button.setObjectName("navButton")
             button.setCheckable(True)
             button.clicked.connect(handler)
             self._nav_group.addButton(button, index)
-            self._nav_buttons.append(button)
-            layout.addWidget(button)
-        self.quick_nav_button = QPushButton("工厂快速验证")
-        self.quick_nav_button.setObjectName("navButton")
-        self.quick_nav_button.setCheckable(True)
-        self._nav_group.addButton(self.quick_nav_button, 7)
-        self.quick_nav_button.clicked.connect(lambda: self._select_main_page(4))
-        layout.addWidget(self.quick_nav_button)
-        self.limit_block_nav_button = QPushButton("姿态验证")
-        self.limit_block_nav_button.setObjectName("navButton")
-        self.limit_block_nav_button.setCheckable(True)
-        self._nav_group.addButton(self.limit_block_nav_button, 9)
-        self.limit_block_nav_button.clicked.connect(lambda: self._select_main_page(6))
-        layout.addWidget(self.limit_block_nav_button)
-        self.diagnostics_nav_button = QPushButton("诊断助手")
-        self.diagnostics_nav_button.setObjectName("navButton")
-        self.diagnostics_nav_button.setCheckable(True)
-        self._nav_group.addButton(self.diagnostics_nav_button, 8)
-        self.diagnostics_nav_button.clicked.connect(lambda: self._select_main_page(5))
-        layout.addWidget(self.diagnostics_nav_button)
-        self.device_nav_buttons = []
-        for index, label in ((7, "IMU 初始化与检查"), (8, "灵巧手测试")):
-            button = QPushButton(label)
-            button.setObjectName("navButton")
-            button.setCheckable(True)
-            self._nav_group.addButton(button, index + 3)
-            button.clicked.connect(lambda checked=False, i=index: self._select_main_page(i))
-            self.device_nav_buttons.append(button)
-            layout.addWidget(button)
-        self.new_window_button = QPushButton("＋ 新开窗口")
-        self.new_window_button.setObjectName("outlineButton")
+            return button
+
+        def page(index, label, tab):
+            return add(index, label, lambda: self._select_main_page(tab))
+
+        self._nav_buttons = [
+            page(0, "样机配置与连接", 0),
+            page(1, "老化测试", 1),
+            page(2, "关节控制", 2),
+            page(3, "PLC 配电柜", 3),
+            add(4, "电机监控", self._show_motor_dialog),
+            add(5, "电机标零", self._show_zero_dialog),
+            add(6, "模块参数", self._show_module_config_dialog),
+        ]
+        self.quick_nav_button = page(7, "工厂快速验证", 4)
+        self.diagnostics_nav_button = page(8, "诊断助手", 5)
+        self.limit_block_nav_button = page(9, "姿态验证", 6)
+        self.device_nav_buttons = [page(10, "IMU 初始化与检查", 7), page(11, "灵巧手测试", 8)]
+        self.chain_nav_button = page(12, "电机串联测试", 9)
+        self.new_window_button = QPushButton("新开窗口")
         self.new_window_button.clicked.connect(self._new_module_window)
-        layout.addSpacing(12)
-        layout.addWidget(self.new_window_button)
+        navigation = NavigationRail(self._nav_group, self.new_window_button)
         self._nav_buttons[0].setChecked(True)
         self.tabs.currentChanged.connect(self._sync_nav_to_tab)
         self.module_config_dialog.finished.connect(self._restore_page_navigation)
         self.motor_dialog.finished.connect(self._restore_page_navigation)
         self.zero_dialog.finished.connect(self._restore_page_navigation)
-        layout.addStretch(1)
         return navigation
 
     def _select_main_page(self, index: int) -> None:
@@ -582,6 +529,8 @@ class FactoryMainWindow(QMainWindow):
         self._sync_nav_to_tab(index)
 
     def _sync_nav_to_tab(self, index: int) -> None:
+        if hasattr(self, "chain_nav_button") and index == 9:
+            self.chain_nav_button.setChecked(True)
         if hasattr(self, "device_nav_buttons") and index in {7, 8}:
             self.device_nav_buttons[index - 7].setChecked(True)
         if hasattr(self, "limit_block_nav_button") and index == 6:
@@ -690,7 +639,7 @@ class FactoryMainWindow(QMainWindow):
         )
         self.limb.currentTextChanged.connect(self._suggest_config)
         self.robot_id = SampleSelector()
-        self.robot_id.setPlaceholderText("模块编号或 SN（必填，保留前导零）")
+        self.robot_id.setPlaceholderText("总成 SN（标零或正式测试时填写）")
         self.robot_id.textChanged.connect(
             lambda value: self.header_robot_label.setText(
                 f"当前样机：{value.strip() or '未填写'}"
@@ -1000,12 +949,13 @@ class FactoryMainWindow(QMainWindow):
 
         heading = QLabel("样机配置与连接")
         heading.setObjectName("pageHeading")
-        description = QLabel(
-            "配置样机与模块参数，按既定顺序完成 CAN 连接、电机扫描和安全使能。"
+        from .connection_view import (
+            ConnectionSteps, arrange_connection_actions, arrange_connection_fields, setup_card_title,
         )
-        description.setObjectName("pageDescription")
-        page_layout.addWidget(heading)
-        page_layout.addWidget(description)
+        title_row = QHBoxLayout()
+        title_row.addWidget(heading)
+        title_row.addStretch()
+        page_layout.addLayout(title_row)
 
         scroll = QScrollArea()
         scroll.setObjectName("operationScroll")
@@ -1023,30 +973,29 @@ class FactoryMainWindow(QMainWindow):
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 1)
 
-        steps = QLabel(
-            "模块参数与 CAN 绑定  →  应用配置  →  连接 CAN  →  扫描电机  →  确认使能"
-        )
-        steps.setObjectName("workflowSteps")
-        steps.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        steps.setWordWrap(True)
-        self.workflow_steps = steps
-        layout.addWidget(steps, 0, 0, 1, 2)
-
-        module_group = QGroupBox("模块与样机")
-        module_group.setObjectName("workflowCard")
+        self.workflow_steps = ConnectionSteps()
+        module_group = QFrame()
+        module_group.setObjectName("contentCard")
         module_layout = QGridLayout(module_group)
-        module_layout.setContentsMargins(16, 14, 16, 16)
-        module_layout.setHorizontalSpacing(12)
-        module_layout.setVerticalSpacing(10)
-        module_layout.setColumnStretch(1, 2)
-        module_layout.setColumnStretch(3, 2)
+        module_layout.setContentsMargins(18, 16, 18, 16)
+        module_layout.setHorizontalSpacing(14)
+        module_layout.setVerticalSpacing(6)
+        for column in (0, 1):
+            module_layout.setColumnStretch(column, 1)
+        setup_card_title(module_layout, "模块与样机")
 
         self.limb = QComboBox()
         for key, label in LIMB_LABELS:
             self.limb.addItem(label, key)
         self.limb.currentIndexChanged.connect(lambda _index: self._suggest_config(self._selected_limb()))
+        self.motor_family = QComboBox()
+        self.motor_family.setAccessibleName("电机型号")
+        self.motor_family.addItem("雷赛 LRO", "LRO")
+        self.motor_family.addItem("自研 RP · 24 轴", "RP")
+        self.motor_family.setToolTip("在模块参数中预览逐轴型号和增益。RP 使用五轴臂。")
+        self.motor_family.currentIndexChanged.connect(lambda _: self._suggest_config(self._selected_limb()))
         self.robot_id = SampleSelector()
-        self.robot_id.setPlaceholderText("模块编号或 SN（必填，保留前导零）")
+        self.robot_id.setPlaceholderText("总成 SN（标零或正式测试时填写）")
         self.backend = QComboBox()
         self.robot_id.textChanged.connect(
             lambda value: self.header_robot_label.setText(
@@ -1075,40 +1024,27 @@ class FactoryMainWindow(QMainWindow):
         self.clear_config_button.setEnabled(False)
         self.clear_config_button.clicked.connect(self._clear_configuration)
 
-        module_layout.addWidget(QLabel("总成"), 0, 0)
-        module_layout.addWidget(self.limb, 0, 1)
-        module_layout.addWidget(QLabel("样机编号"), 0, 2)
-        module_layout.addWidget(self.robot_id, 0, 3)
-        module_layout.addWidget(QLabel("后端"), 1, 0)
-        module_layout.addWidget(self.backend, 1, 1)
-        module_layout.addWidget(QLabel("配置文件"), 1, 2)
-        module_layout.addWidget(self.config_path, 1, 3)
-        module_layout.addWidget(self.config_summary_label, 2, 0, 1, 2)
-        module_layout.addWidget(self.module_config_button, 2, 2)
-        module_layout.addWidget(self.configure_button, 2, 3)
-        module_layout.addWidget(self.active_config_label, 3, 0, 1, 3)
-        module_layout.addWidget(self.clear_config_button, 3, 3)
+        arrange_connection_fields(self, module_layout)
         self._suggest_config(self._selected_limb())
-
-        preparation_group = QGroupBox("连接与执行准备")
-        preparation_group.setObjectName("workflowCard")
+        preparation_group = QFrame()
+        preparation_group.setObjectName("contentCard")
         preparation_layout = QGridLayout(preparation_group)
-        preparation_layout.setContentsMargins(16, 14, 16, 16)
-        preparation_layout.setHorizontalSpacing(12)
-        preparation_layout.setVerticalSpacing(12)
+        preparation_layout.setContentsMargins(18, 16, 18, 16)
+        preparation_layout.setSpacing(8)
         preparation_layout.setColumnStretch(0, 1)
-        preparation_layout.setColumnStretch(1, 1)
-
-        status_panel = QFrame()
-        status_panel.setObjectName("phasePanel")
+        setup_card_title(preparation_layout, "连接与使能")
+        self.connection_status = status_panel = QFrame()
+        status_panel.setObjectName("connectionStatus")
         status_layout = QHBoxLayout(status_panel)
-        status_layout.setContentsMargins(10, 8, 10, 8)
+        status_layout.setContentsMargins(10, 6, 10, 6)
         status_layout.setSpacing(8)
-        self.can_status_label = QLabel("CAN\n未连接")
-        self.motor_discovery_label = QLabel("电机\n未发现")
-        self.motor_enable_label = QLabel("使能\n否")
-        self.position_hold_label = QLabel("位置保持\n未运行")
-        self.feedback_read_label = QLabel("状态读取\n等待连接")
+        from .manual_view import StatusLabel
+
+        self.can_status_label = StatusLabel("CAN\n未连接")
+        self.motor_discovery_label = StatusLabel("电机\n未发现")
+        self.motor_enable_label = StatusLabel("使能\n否")
+        self.position_hold_label = StatusLabel("位置保持\n未运行")
+        self.feedback_read_label = StatusLabel("状态读取\n等待连接")
         for label in (
             self.can_status_label,
             self.motor_discovery_label,
@@ -1119,18 +1055,13 @@ class FactoryMainWindow(QMainWindow):
             label.setObjectName("infoPanel")
             label.setAlignment(Qt.AlignmentFlag.AlignCenter)
             label.setWordWrap(True)
+            if status_layout.count():
+                rule = QFrame()
+                rule.setObjectName("setupLine")
+                rule.setFixedWidth(1)
+                status_layout.addWidget(rule)
             status_layout.addWidget(label, 1)
-        preparation_layout.addWidget(status_panel, 0, 0, 1, 2)
 
-        connection_panel = QFrame()
-        connection_panel.setObjectName("phasePanel")
-        connection_layout = QGridLayout(connection_panel)
-        connection_layout.setContentsMargins(12, 12, 12, 12)
-        connection_layout.setHorizontalSpacing(10)
-        connection_layout.setVerticalSpacing(10)
-        connection_title = QLabel("连接与使能")
-        connection_title.setObjectName("sectionTitle")
-        connection_layout.addWidget(connection_title, 0, 0, 1, 4)
         self.can_connect_button = QPushButton("1. 连接 CAN")
         self.can_connect_button.setObjectName("primaryButton")
         self.can_connect_button.setEnabled(False)
@@ -1146,38 +1077,22 @@ class FactoryMainWindow(QMainWindow):
         self.disconnect_button.setObjectName("outlineButton")
         self.disconnect_button.setEnabled(False)
         self.disconnect_button.clicked.connect(self._disconnect)
-        for column, button in enumerate(
-            (
-                self.can_connect_button,
-                self.discover_button,
-                self.enable_motors_button,
-                self.disconnect_button,
-            )
-        ):
-            connection_layout.setColumnStretch(column, 1)
-            connection_layout.addWidget(button, 1, column)
-        connection_hint = QLabel("使能前确认急停、安全回路、无人区和机构无干涉。")
-        connection_hint.setObjectName("muted")
-        connection_hint.setWordWrap(True)
+        arrange_connection_actions(self, preparation_layout)
+        self.connection_hint = QLabel(
+            "使能前安全确认      ｜      确认急停和安全回路有效，运动范围内无人，机构无干涉。"
+        )
+        self.connection_hint.setObjectName("setupSafety")
+        self.connection_hint.setWordWrap(True)
         self.motor_monitor_button = QPushButton("打开电机监控…")
         self.motor_monitor_button.setObjectName("outlineButton")
         self.motor_monitor_button.clicked.connect(self._show_motor_dialog)
         self.zeroing_button = QPushButton("打开电机标零…")
         self.zeroing_button.setObjectName("outlineButton")
         self.zeroing_button.clicked.connect(self._show_zero_dialog)
-        connection_layout.addWidget(self.motor_monitor_button, 2, 0, 1, 2)
-        connection_layout.addWidget(self.zeroing_button, 2, 2, 1, 2)
-        connection_layout.addWidget(connection_hint, 3, 0, 1, 4)
+        title_row.addWidget(self.motor_monitor_button)
+        title_row.addWidget(self.zeroing_button)
 
-        trajectory_panel = QFrame()
-        trajectory_panel.setObjectName("phasePanel")
-        trajectory_layout = QVBoxLayout(trajectory_panel)
-        trajectory_layout.setContentsMargins(8, 8, 8, 8)
-        trajectory_layout.setSpacing(7)
-        trajectory_title = QLabel("轨迹、回位与预检")
-        trajectory_title.setObjectName("phaseTitle")
-        trajectory_layout.addWidget(trajectory_title)
-        import_row = QHBoxLayout()
+        # Widgets are arranged by AgingDashboard after all bindings are installed.
         self.trajectory_path = QLineEdit()
         self.trajectory_path.setReadOnly(True)
         self.trajectory_path.setPlaceholderText("应用模块后选择 .npz 轨迹")
@@ -1185,14 +1100,9 @@ class FactoryMainWindow(QMainWindow):
         self.import_button.setObjectName("outlineButton")
         self.import_button.setEnabled(False)
         self.import_button.clicked.connect(self._choose_trajectory)
-        import_row.addWidget(self.trajectory_path, 1)
-        import_row.addWidget(self.import_button)
-        trajectory_layout.addLayout(import_row)
         self.trajectory_info = QLabel("尚未导入轨迹")
         self.trajectory_info.setObjectName("infoPanel")
         self.trajectory_info.setWordWrap(True)
-        trajectory_layout.addWidget(self.trajectory_info)
-        preflight_actions = QHBoxLayout()
         self.reset_button = QPushButton("回默认位")
         self.reset_button.setObjectName("outlineButton")
         self.reset_button.setEnabled(False)
@@ -1201,31 +1111,13 @@ class FactoryMainWindow(QMainWindow):
         self.preflight_button.setObjectName("primaryButton")
         self.preflight_button.setEnabled(False)
         self.preflight_button.clicked.connect(self._confirm_preflight)
-        preflight_actions.addWidget(self.reset_button)
         self.motor_fault_reset_button = QPushButton("复位电机故障")
         self.motor_fault_reset_button.setObjectName("outlineButton")
         self.motor_fault_reset_button.setEnabled(False)
         self.motor_fault_reset_button.clicked.connect(self._reset_motor_fault)
-        preflight_actions.addWidget(self.motor_fault_reset_button)
-        preflight_actions.addWidget(self.preflight_button, 1)
-        trajectory_layout.addLayout(preflight_actions)
         self.preflight_result = QLabel("等待轨迹导入")
         self.preflight_result.setObjectName("infoPanel")
         self.preflight_result.setWordWrap(True)
-        trajectory_layout.addWidget(self.preflight_result)
-
-        preparation_layout.addWidget(connection_panel, 1, 0, 1, 2)
-        self._trajectory_panel = trajectory_panel
-
-        aging_group = QGroupBox("老化运行")
-        aging_group.setObjectName("workflowCard")
-        aging_layout = QGridLayout(aging_group)
-        aging_layout.setContentsMargins(12, 10, 12, 10)
-        aging_layout.setHorizontalSpacing(10)
-        aging_layout.setVerticalSpacing(8)
-        aging_layout.setColumnStretch(1, 2)
-        aging_layout.setColumnStretch(3, 2)
-        aging_layout.setColumnStretch(4, 2)
 
         self.speed = QDoubleSpinBox()
         self.speed.setRange(0.1, 5.0)
@@ -1265,30 +1157,6 @@ class FactoryMainWindow(QMainWindow):
         self.start_button.setEnabled(False)
         self.start_button.clicked.connect(self._start_playback)
 
-        aging_layout.addWidget(QLabel("播放速度"), 0, 0)
-        aging_layout.addWidget(self.speed, 0, 1)
-        record_row = QHBoxLayout()
-        record_row.setSpacing(5)
-        record_row.addWidget(self.record)
-        record_row.addWidget(QLabel("记录频率"))
-        record_row.addWidget(self.record_rate_hz)
-        aging_layout.addLayout(record_row, 0, 2)
-        test_id_row = QHBoxLayout()
-        test_id_row.setSpacing(6)
-        test_id_label = QLabel("测试单号")
-        test_id_label.setAlignment(
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-        )
-        test_id_row.addWidget(test_id_label)
-        test_id_row.addWidget(self.test_id, 1)
-        aging_layout.addLayout(test_id_row, 0, 3, 1, 2)
-        aging_layout.addWidget(self.duration_mode, 1, 0)
-        aging_layout.addWidget(self.duration_hours, 1, 1)
-        aging_layout.addWidget(self.cycles_mode, 1, 2)
-        aging_layout.addWidget(self.cycles, 1, 3)
-        aging_layout.addWidget(self.start_button, 1, 4)
-
-        controls = QHBoxLayout()
         self.pause_button = QPushButton("暂停")
         self.pause_button.setObjectName("outlineButton")
         self.resume_button = QPushButton("继续")
@@ -1314,29 +1182,25 @@ class FactoryMainWindow(QMainWindow):
             self.disable_button,
         ):
             button.setEnabled(False)
-            controls.addWidget(button, 1)
-        aging_layout.addLayout(controls, 2, 0, 1, 5)
         self.mujoco_completion = QCheckBox("结束后按 MuJoCo 轨迹下垂，再软件失能")
         self.mujoco_completion.setObjectName("mujocoCompletion")
         self.mujoco_completion.setChecked(True)
         self.mujoco_completion.setToolTip("适用于左右 5/7 自由度手臂。开始前需确认模型姿态及撤力安全；未选择时沿用原收尾配置。")
-        aging_layout.addWidget(self.mujoco_completion, 3, 0, 1, 5)
         self._update_run_limit_mode()
 
         self._operation_grid = layout
-        self._aging_group = aging_group
         self._operation_cards = (module_group, preparation_group)
-        layout.addWidget(module_group, 1, 0, 1, 2)
-        layout.addWidget(preparation_group, 2, 0, 1, 2)
-        layout.setRowStretch(2, 1)
-
+        self._arrange_operation_cards(False)
         scroll.setWidget(content)
         page_layout.addWidget(scroll, 1)
         return page
 
-    def _build_platform_login_row(self) -> QHBoxLayout:
+    def _build_platform_login_row(self) -> QVBoxLayout:
+        stack = QVBoxLayout()
+        stack.setSpacing(0)
         row = QHBoxLayout()
-        row.setSpacing(8)
+        row.setSpacing(10)
+        stack.addLayout(row)
         self.data_domain = QComboBox()
         self.data_domain.addItem("研发模式", "RESEARCH")
         self.data_domain.addItem("工厂模式", "FACTORY")
@@ -1345,19 +1209,20 @@ class FactoryMainWindow(QMainWindow):
         self.platform_station_id = QLineEdit()
         self.platform_station_id.setObjectName("headerField")
         self.platform_station_id.setMaxLength(64)
-        self.platform_station_id.setPlaceholderText("本机台架，例如 a10")
-        self.platform_station_id.setFixedWidth(150)
-        self.platform_station_id.setToolTip("本次实际执行测试的台架编号，独立于用例选择；正式测试需填写平台已启用的工位。")
-        self.platform_station_id.editingFinished.connect(self._save_local_bench)
+        self.platform_station_id.setPlaceholderText("编号")
+        self.platform_station_id.setFixedWidth(86)
+        self.platform_station_id.setAccessibleName("台架编号")
+        self.platform_station_id.setToolTip("填写本次实际台架编号。首次上报成功后保存，切换台架请重新登录。")
         self.platform_username = QLineEdit()
         self.platform_username.setObjectName("headerField")
         self.platform_username.setPlaceholderText("操作员账号")
-        self.platform_username.setFixedWidth(150)
+        self.platform_username.setAccessibleName("操作员账号")
         self.platform_password = QLineEdit()
         self.platform_password.setObjectName("headerField")
-        self.platform_password.setPlaceholderText("密码（仅保存在内存）")
+        self.platform_password.setPlaceholderText("输入平台密码")
+        self.platform_password.setToolTip("密码仅在内存中使用，关闭面板后清空。")
         self.platform_password.setEchoMode(QLineEdit.EchoMode.Password)
-        self.platform_password.setFixedWidth(168)
+        self.platform_password.setAccessibleName("平台密码")
         self.platform_password.returnPressed.connect(self._platform_login)
         self.platform_login_button = QPushButton("登录测试平台")
         self.platform_login_button.clicked.connect(self._platform_login)
@@ -1374,96 +1239,84 @@ class FactoryMainWindow(QMainWindow):
         self.motor_firmware_button.clicked.connect(self._show_motor_firmware)
         self.platform_identity_label = QLabel("平台账号：未登录")
         self.platform_identity_label.setObjectName("headerMuted")
-        row.addWidget(self.data_domain)
+        self.account_button = QPushButton("登录测试平台")
+        self.account_button.setObjectName("accountButton")
+        self.account_button.setCheckable(True)
+        self.account_button.setAccessibleName("展开或收起平台账号与工位设置")
+        self.account_button.toggled.connect(self._toggle_platform_login)
+        self.bench_button = QPushButton("台架")
+        self.bench_button.setObjectName("stationTitle")
+        self.bench_button.clicked.connect(self.platform_station_id.setFocus)
+        style_header_icons(self.bench_button, self.motor_firmware_button,
+                           self.software_update_button, self.account_button)
+        row.addWidget(self.bench_button)
         row.addWidget(self.platform_station_id)
-        row.addWidget(self.platform_username)
-        row.addWidget(self.platform_password)
-        row.addWidget(self.platform_login_button)
-        row.addWidget(self.platform_logout_button)
-        row.addWidget(self.software_update_button)
+        self.sample_row = QHBoxLayout()
+        self.sample_row.setSpacing(9)
+        self.sample_row.addWidget(self.header_robot_label)
+        self.sample_row.addWidget(self.header_module_label)
+        row.addLayout(self.sample_row)
+        row.addWidget(self.connection_badge)
+        row.addStretch(1)
         row.addWidget(self.motor_firmware_button)
-        row.addWidget(self.platform_identity_label, 1)
-        return row
+        row.addWidget(self.software_update_button)
+        row.addWidget(self.data_domain)
+        row.addWidget(self.account_button)
+
+        # The sign-in pane is non-modal. Safety controls remain reachable.
+        fields = QHBoxLayout()
+        fields.setSpacing(10)
+        self.account_heading = QLabel("平台账号")
+        self.account_heading.setObjectName("fieldLabel")
+        self._login_fields = (self.account_heading, self.platform_username, self.platform_password,
+                              self.platform_login_button, self.platform_logout_button)
+        for field in self._login_fields:
+            fields.addWidget(field, 2 if isinstance(field, QLineEdit) else 0)
+            field.hide()
+        fields.addStretch(1)
+        self.platform_username.setMaximumWidth(225)
+        self.platform_password.setMaximumWidth(225)
+        stack.addLayout(fields)
+        self._login_row = fields
+        return stack
+
+    def _toggle_platform_login(self, opened: bool) -> None:
+        self._login_row.setContentsMargins(0, 10 if opened else 0, 0, 0)
+        for widget in self._login_fields:
+            widget.setVisible(opened)
+        self.account_heading.setVisible(opened and not self._compact_layout)
+        if opened:
+            self.platform_username.setFocus()
+        else:
+            self.platform_password.clear()
 
     def _build_aging_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("tabPage")
-        page_layout = QVBoxLayout(page)
-        page_layout.setContentsMargins(0, 0, 0, 4)
-        page_layout.setSpacing(12)
+        from .station_dashboard import AgingDashboard
 
-        heading = QLabel("老化测试")
-        heading.setObjectName("pageHeading")
-        description = QLabel(
-            "完成轨迹导入、回位和安全预检后运行老化测试，并持续查看记录与关键结果。"
-        )
-        description.setObjectName("pageDescription")
-        page_layout.addWidget(heading)
-        page_layout.addWidget(description)
-
-        steps = QLabel(
-            "导入轨迹  →  低速回默认位  →  安全预检  →  老化运行  →  保存记录 / 下一组"
-        )
-        steps.setObjectName("workflowSteps")
-        steps.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        steps.setWordWrap(True)
-        page_layout.addWidget(steps)
-        context_row = QHBoxLayout()
-        context_row.addWidget(QLabel("用例编号"))
         self.platform_case_code = QComboBox()
         self.platform_case_code.addItem("请选择用例编号", None)
         self.platform_case_code.addItem("其他", OTHER_CASE)
         self.platform_case_code.setToolTip("必须选择用例。没有对应用例时选其他并填写名称；核实提交后归档到待归类区。")
         self.platform_case_code.currentIndexChanged.connect(self._platform_case_changed)
-        context_row.addWidget(self.platform_case_code, 2)
-        context_row.addWidget(QLabel("测试计划（可选）"))
         self.platform_test_profile = QComboBox()
         self.platform_test_profile.addItem("不关联计划（本地保存）", None)
         self.platform_test_profile.setToolTip("样机编号与用例独立选择，部位兼容即可运行。可选关联当前样机已有计划；不关联时先保存在本机。")
         self.platform_test_profile.currentIndexChanged.connect(self._platform_profile_changed)
-        context_row.addWidget(self.platform_test_profile, 3)
-        context_row.addWidget(QLabel("测试阶段"))
         self.platform_stage = QComboBox()
         self.platform_stage.addItem("测试阶段1", {"sequence_no": 1, "stage_name": "测试阶段1"})
         self.platform_stage.setToolTip("使用平台已经建好的测试阶段。")
-        context_row.addWidget(self.platform_stage, 2)
-        page_layout.addLayout(context_row)
         self.platform_context_status = QLabel("样机编号与用例独立选择，部位兼容即可运行；顶栏填写实际台架，测试计划可选。")
         self.platform_context_status.setObjectName("muted")
         self.platform_context_status.setWordWrap(True)
-        page_layout.addWidget(self.platform_context_status)
-        setup_row = QHBoxLayout()
-        setup_row.setSpacing(16)
-        setup_row.addWidget(self._trajectory_panel, 1)
-        setup_row.addWidget(self._aging_group, 1)
-        page_layout.addLayout(setup_row)
-
-        result_group = QGroupBox("运行记录与关键结果")
-        result_group.setObjectName("workflowCard")
-        result_layout = QVBoxLayout(result_group)
-        result_layout.setContentsMargins(16, 14, 16, 16)
-        result_layout.setSpacing(10)
         self.submission_status_label = QLabel("尚未提交。核实并提交后才归档原始 CSV；批准前不进入正式统计。")
         self.submission_status_label.setObjectName("infoPanel")
         self.submission_status_label.setWordWrap(True)
-        result_layout.addWidget(self.submission_status_label)
-        status_row = QHBoxLayout()
         self.aging_elapsed_label = QLabel("已运行：00:00:00")
         self.aging_cycle_label = QLabel("循环：0")
         self.aging_record_label = QLabel("记录：未开始")
         self.completion_label = QLabel("收尾：未开始")
-        for label in (
-            self.aging_elapsed_label,
-            self.aging_cycle_label,
-            self.aging_record_label,
-            self.completion_label,
-        ):
-            label.setObjectName("infoPanel")
-            status_row.addWidget(label, 1)
         self.preview_curves_button = QPushButton("查看曲线")
         self.preview_curves_button.clicked.connect(self._open_preview_curves)
-        status_row.addWidget(self.preview_curves_button)
-        result_layout.addLayout(status_row)
 
         aging_headers = (
             "关节",
@@ -1471,7 +1324,7 @@ class FactoryMainWindow(QMainWindow):
             "跟踪 RMS(°)",
             "最大误差(°)",
             "峰值力矩(N·m)",
-            "当前温度(°C)",
+            "末次温度(°C)",
             "温升(°C)",
             "错误样本",
         )
@@ -1488,8 +1341,18 @@ class FactoryMainWindow(QMainWindow):
         self.aging_statistics_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
-        result_layout.addWidget(self.aging_statistics_table, 1)
 
+        self.quality_line = QLabel("采样质量  ·  等待记录")
+        self.quality_line.setWordWrap(True)
+        self.quality_line.setObjectName("qualityLine")
+        history_group = QGroupBox("本地执行记录与归档")
+        history_group.setObjectName("workflowCard")
+        history_layout = QVBoxLayout(history_group)
+        history_layout.setContentsMargins(16, 14, 16, 16)
+        history_layout.setSpacing(10)
+        self.queue_summary = QLabel("本机报告队列  ·  等待刷新")
+        self.queue_summary.setObjectName("qualityLine")
+        self.queue_summary.setWordWrap(True)
         history_filters = QHBoxLayout()
         history_filters.addWidget(QLabel("本地记录日期"))
         self.history_period = QComboBox()
@@ -1531,9 +1394,7 @@ class FactoryMainWindow(QMainWindow):
         self.export_history_csv_button.setObjectName("outlineButton")
         self.export_history_csv_button.setToolTip("按RP1标准模板的17列导出筛选范围内全部执行记录，包含所有分页。原始采样与更正审计另行保留；Excel导入时将样品编号设为文本。")
         self.export_history_csv_button.clicked.connect(self._export_history_csv)
-        history_filters.addWidget(self.open_records_button)
-        history_filters.addWidget(self.export_history_csv_button)
-        result_layout.addLayout(history_filters)
+        history_layout.addLayout(history_filters)
 
         self.execution_history_table = QTableWidget(0, 9)
         self.execution_history_table.setHorizontalHeaderLabels(
@@ -1551,11 +1412,19 @@ class FactoryMainWindow(QMainWindow):
         self.execution_history_table.horizontalHeader().setSectionResizeMode(
             QHeaderView.ResizeMode.Stretch
         )
-        self.execution_history_table.setMaximumHeight(180)
+        self.execution_history_table.setMinimumHeight(190)
+        self.execution_history_table.verticalHeader().hide()
+        self.execution_history_table.setShowGrid(False)
+        self.execution_history_table.verticalHeader().setDefaultSectionSize(39)
         self.execution_history_table.currentCellChanged.connect(
             lambda *_args: self._update_execution_actions()
         )
-        result_layout.addWidget(self.execution_history_table)
+        self.execution_history_table.itemSelectionChanged.connect(self._update_execution_actions)
+        history_layout.addWidget(self.execution_history_table, 1)
+        self.history_target_label = QLabel("请选择一条历史记录，下方操作仅作用于所选记录。")
+        self.history_target_label.setTextFormat(Qt.TextFormat.PlainText)
+        self.history_target_label.setWordWrap(True)
+        history_layout.addWidget(self.history_target_label)
 
         history_paging = QHBoxLayout()
         self.history_count_label = QLabel("本地执行记录：待读取")
@@ -1568,7 +1437,7 @@ class FactoryMainWindow(QMainWindow):
             history_paging.addWidget(button)
         self.history_previous_button.clicked.connect(lambda: self._load_execution_history(max(0, self._history_offset - 100)))
         self.history_next_button.clicked.connect(lambda: self._load_execution_history(self._history_offset + 100))
-        result_layout.addLayout(history_paging)
+        history_layout.addLayout(history_paging)
         self.history_period.currentIndexChanged.connect(self._history_period_changed)
         self.history_from.dateChanged.connect(lambda _date: self._refresh_execution_history())
         self.history_to.dateChanged.connect(lambda _date: self._refresh_execution_history())
@@ -1617,20 +1486,21 @@ class FactoryMainWindow(QMainWindow):
         self.next_run_button.setObjectName("primaryButton")
         self.next_run_button.setEnabled(False)
         self.next_run_button.clicked.connect(self._prepare_next_run)
-        for button in (
-            self.refresh_history_button,
-            self.import_history_button,
-            self.save_csv_button,
-            self.export_bundle_button,
-            self.submit_review_button,
-            self.retry_upload_button,
-            self.review_comment_button,
-            self.rebuild_report_button,
-            self.view_analysis_button,
-            self.next_run_button,
-        ):
+        for button in (self.refresh_history_button, self.import_history_button):
+            history_filters.addWidget(button)
+        file_actions = QHBoxLayout()
+        file_actions.addWidget(self.queue_summary, 1)
+        file_actions.addWidget(self.open_records_button)
+        file_actions.addWidget(self.export_history_csv_button)
+        history_layout.insertLayout(0, file_actions)
+        for button in (self.rebuild_report_button, self.view_analysis_button,
+                       self.save_csv_button, self.export_bundle_button):
             action_row.addWidget(button)
-        result_layout.addLayout(action_row)
+        action_row.addStretch()
+        for button in (self.review_comment_button, self.retry_upload_button,
+                       self.submit_review_button, self.next_run_button):
+            action_row.addWidget(button)
+        history_layout.addLayout(action_row)
         local_actions = QHBoxLayout()
         self.view_summary_button = QPushButton("查看摘要")
         self.view_summary_button.setObjectName("outlineButton")
@@ -1644,9 +1514,9 @@ class FactoryMainWindow(QMainWindow):
         local_actions.addWidget(self.local_correction_button)
         local_actions.addWidget(QLabel('只更新本机列表和台账；保留原值，不上传或审批。'))
         local_actions.addStretch()
-        result_layout.addLayout(local_actions)
-        page_layout.addWidget(result_group, 1)
-        return page
+        history_layout.addLayout(local_actions)
+        self.aging_dashboard = AgingDashboard(self, history_group)
+        return self.aging_dashboard
 
     def _build_manual_control_page(self) -> QWidget:
         page = QWidget()
@@ -1657,28 +1527,14 @@ class FactoryMainWindow(QMainWindow):
 
         heading = QLabel("关节控制")
         heading.setObjectName("pageHeading")
-        description = QLabel("查看当前关节角度，在安全确认后调整目标角度和移动速度。")
-        description.setObjectName("pageDescription")
-        layout.addWidget(heading)
-        layout.addWidget(description)
-
         warning = QLabel(
-            "关节控制仅用于已连接并使能的样机。发送前确认无人进入运动范围、"
-            "目标角度无干涉。进入控制后，可直接点击或长按目标角度右侧的上下按钮，"
-            "也可输入角度、拖动速度滑块；修改会自动发送，本页面不录制轨迹。"
+            "关节控制仅用于已连接并使能的样机。进入控制后，"
+            "修改目标角度与移动速度将自动发送，本页面不录制轨迹。"
         )
         warning.setObjectName("zeroWarning")
         warning.setWordWrap(True)
-        layout.addWidget(warning)
-
-        card = QFrame()
-        card.setObjectName("contentCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 16, 16, 16)
-        card_layout.setSpacing(12)
         self.manual_status_label = QLabel("等待样机配置、连接并使能")
         self.manual_status_label.setObjectName("infoPanel")
-        card_layout.addWidget(self.manual_status_label)
 
         self.manual_joint_table = QTableWidget(0, 4)
         self.manual_joint_table.setHorizontalHeaderLabels(
@@ -1701,10 +1557,7 @@ class FactoryMainWindow(QMainWindow):
         self.manual_joint_table.setSelectionMode(
             QAbstractItemView.SelectionMode.NoSelection
         )
-        card_layout.addWidget(self.manual_joint_table, 1)
 
-        speed_row = QHBoxLayout()
-        speed_row.addWidget(QLabel("移动速度"))
         self.manual_speed_slider = QSlider(Qt.Orientation.Horizontal)
         self.manual_speed_slider.setRange(1, 1800)
         self.manual_speed_slider.setValue(100)
@@ -1717,11 +1570,6 @@ class FactoryMainWindow(QMainWindow):
         self.manual_speed_spin.setEnabled(False)
         self.manual_speed_slider.valueChanged.connect(self._manual_speed_from_slider)
         self.manual_speed_spin.valueChanged.connect(self._manual_speed_from_spin)
-        speed_row.addWidget(self.manual_speed_slider, 1)
-        speed_row.addWidget(self.manual_speed_spin)
-        card_layout.addLayout(speed_row)
-
-        actions = QHBoxLayout()
         self.manual_current_button = QPushButton("读取当前位置为目标")
         self.manual_current_button.setObjectName("outlineButton")
         self.manual_current_button.clicked.connect(self._manual_use_current)
@@ -1736,31 +1584,26 @@ class FactoryMainWindow(QMainWindow):
         self.manual_disable_button = QPushButton("软件失能")
         self.manual_disable_button.setObjectName("dangerButton")
         self.manual_disable_button.clicked.connect(self._software_disable)
-        for button in (
-            self.manual_current_button,
-            self.manual_move_button,
-            self.manual_stop_button,
-            self.manual_disable_button,
-        ):
-            actions.addWidget(button, 1)
-        card_layout.addLayout(actions)
         self.manual_command_timer = QTimer(self)
         self.manual_command_timer.setSingleShot(True)
         self.manual_command_timer.setInterval(40)
         self.manual_command_timer.timeout.connect(self._dispatch_manual_command)
-        layout.addWidget(card, 1)
+        from .manual_view import arrange
+
+        arrange(page, self, heading, warning)
         return page
 
     def _build_config_dialog(self) -> QDialog:
         dialog = QDialog(self)
         dialog.setObjectName("moduleConfigDialog")
         dialog.setWindowTitle("模块参数")
-        dialog.resize(1180, 760)
+        screen = self.screen().availableGeometry()
+        dialog.resize(min(1180, screen.width() - 40), min(780, screen.height() - 70))
         dialog.setMinimumSize(820, 560)
         self.module_config_dialog = dialog
         layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 18, 18, 16)
-        layout.setSpacing(14)
+        layout.setContentsMargins(16, 12, 16, 14)
+        layout.setSpacing(10)
 
         config_root = os.environ.get("RP1_HMI_STATION_CONFIG_DIR", "~/.local/state/rp1-test-hmi/config/stations")
         location_note = QLabel(
@@ -1781,9 +1624,19 @@ class FactoryMainWindow(QMainWindow):
             "接口、模式和波特率必须在本页确认。"
         )
         config_note.setObjectName("muted")
+        config_note.setWordWrap(True)
+        self.deploy_config_button = QPushButton("导入 RP 整机配置…")
+        self.deploy_config_button.setObjectName("outlineButton")
+        self.deploy_config_button.setToolTip("选中对应总成后导入部署目录里的 robot.yaml，必要时再选择同版策略。")
+        self.deploy_config_button.clicked.connect(self._choose_deploy_config)
         self.upload_config_button = QPushButton("导入 YAML…")
         self.upload_config_button.clicked.connect(self._choose_config)
-        self.preview_config_button = QPushButton("读取网关路径")
+        self.preview_config_button = QPushButton("读取网关配置")
+        self.gateway_config_label = QLabel()
+        self.gateway_config_label.setObjectName("summaryPanel")
+        self.gateway_config_label.setWordWrap(True)
+        layout.addWidget(self.gateway_config_label)
+        self._update_gateway_source()
         self.preview_config_button.setObjectName("outlineButton")
         self.preview_config_button.clicked.connect(self._preview_config)
         self.refresh_can_button = QPushButton("刷新 CAN")
@@ -1791,6 +1644,7 @@ class FactoryMainWindow(QMainWindow):
         self.refresh_can_button.clicked.connect(self._refresh_can_interfaces)
         toolbar_layout.addWidget(config_note, 1)
         toolbar_layout.addWidget(self.upload_config_button)
+        toolbar_layout.addWidget(self.deploy_config_button)
         toolbar_layout.addWidget(self.preview_config_button)
         toolbar_layout.addWidget(self.refresh_can_button)
         layout.addWidget(toolbar)
@@ -1800,7 +1654,12 @@ class FactoryMainWindow(QMainWindow):
         motor_layout = QVBoxLayout(motor_group)
         motor_layout.setContentsMargins(12, 12, 12, 12)
         self.config_motor_table = QTableWidget(0, len(self.CONFIG_MOTOR_COLUMNS))
+        from .motor_selection import DriveDelegate
+        from .motor_preset_editor import MotorPresetEditor
+        self.motor_presets = MotorPresetEditor(self, motor_layout)
         self.config_motor_table.setHorizontalHeaderLabels(self.CONFIG_MOTOR_COLUMNS)
+        for column in (3, 4):
+            self.config_motor_table.setItemDelegateForColumn(column, DriveDelegate(self.config_motor_table, self.motor_presets.edited))
         self.config_motor_table.setAlternatingRowColors(True)
         self.config_motor_table.setSelectionBehavior(
             QAbstractItemView.SelectionBehavior.SelectRows
@@ -1817,8 +1676,8 @@ class FactoryMainWindow(QMainWindow):
             0,
             QHeaderView.ResizeMode.ResizeToContents,
         )
-        self.config_motor_table.verticalHeader().setDefaultSectionSize(42)
-        for column, width in enumerate((56, 180, 72, 110, 100, 84, 84, 84, 72)):
+        self.config_motor_table.verticalHeader().setDefaultSectionSize(36)
+        for column, width in enumerate((56, 180, 80, 110, 130, 84, 84, 84, 72)):
             if column not in {0, 1}:
                 self.config_motor_table.setColumnWidth(column, width)
         motor_layout.addWidget(self.config_motor_table)
@@ -1853,76 +1712,37 @@ class FactoryMainWindow(QMainWindow):
         action_row = QHBoxLayout()
         self.config_validation_label = QLabel("请先导入或读取 YAML 配置")
         self.config_validation_label.setObjectName("infoPanel")
+        self.config_validation_label.setWordWrap(True)
         self.apply_editor_button = QPushButton("应用模块配置")
         self.apply_editor_button.setObjectName("primaryButton")
         self.apply_editor_button.clicked.connect(self._configure)
         action_row.addWidget(self.config_validation_label, 1)
+        close_button = QPushButton("关闭")
+        close_button.setObjectName("outlineButton")
+        close_button.clicked.connect(dialog.reject)
+        action_row.addWidget(close_button)
         action_row.addWidget(self.apply_editor_button)
         layout.addLayout(action_row)
-        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
-        buttons.rejected.connect(dialog.reject)
-        layout.addWidget(buttons)
         return dialog
 
     def _build_motor_page(self) -> QWidget:
-        page = QWidget()
-        page.setObjectName("tabPage")
-        layout = QVBoxLayout(page)
-        layout.setContentsMargins(10, 10, 10, 10)
-        layout.setSpacing(10)
-        heading = QLabel("电机监控")
-        heading.setObjectName("pageHeading")
-        layout.addWidget(heading)
-        card = QFrame()
-        card.setObjectName("contentCard")
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 16, 16, 16)
-        card_layout.setSpacing(12)
+        from .station_dashboard import DriveMonitor
+
         note = QLabel(
             "error_id 仅表示电机驱动器硬件报码；“软件诊断”显示通信超时等"
             "上位机安全诊断，并保留触发时记录。角度单位为度；"
             "“—”表示尚未收到有效反馈。固件版本为自动查询的实际读回，"
             "0x1E 列依次显示数值软件、硬件和协议读回，与固件字符串分别显示；"
             "109显示估算力矩=Iq×该电机实测Kt，保留原始Iq；108沿用原力矩反馈。"
-            "读取成功不等于协议已确认。标零请使用独立的“电机标零”功能。"
+            "RP 电机电流、Iq 与母线电流分别显示，不以电流代替力矩。读取成功不等于协议已确认。"
         )
         note.setObjectName("muted")
         note.setWordWrap(True)
         self.motor_table_model = GridTableModel(self.MOTOR_COLUMNS, self)
-        self.motor_table = QTableView()
-        self.motor_table.setObjectName("motorTable")
-        self.motor_table.setModel(self.motor_table_model)
-        self.motor_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.motor_table.setSelectionBehavior(
-            QAbstractItemView.SelectionBehavior.SelectRows
-        )
-        self.motor_table.setAlternatingRowColors(True)
-        self.motor_table.setSortingEnabled(False)
-        self.motor_table.horizontalHeader().setStretchLastSection(False)
-        self.motor_table.horizontalHeader().setSectionResizeMode(
-            QHeaderView.ResizeMode.Interactive
-        )
-        self.motor_table.horizontalHeader().setSectionResizeMode(
-            0,
-            QHeaderView.ResizeMode.Stretch,
-        )
-        self.motor_table.verticalHeader().setVisible(False)
-        self.motor_table.verticalHeader().setDefaultSectionSize(42)
-        self.motor_table.horizontalHeader().setMinimumSectionSize(42)
-        self.motor_table.horizontalHeader().setDefaultSectionSize(68)
-        for column, width in enumerate(
-            (130, 48, 58, 142, 124, 225, 150, 70, 70, 70, 78, 82, 72, 88, 88, 72, 200, 90, 88, 82, 70)
-        ):
-            if column:
-                self.motor_table.setColumnWidth(column, width)
-        self.motor_table.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
-        )
-        card_layout.addWidget(note)
-        card_layout.addWidget(self.motor_table, 1)
-        layout.addWidget(card, 1)
-        return page
+        self.drive_monitor = DriveMonitor(self.motor_table_model, note)
+        self.motor_table = self.drive_monitor.table
+        self.motor_diagnostics = self.drive_monitor.diagnostics
+        return self.drive_monitor
 
     def _build_zero_page(self) -> QWidget:
         page = QWidget()
@@ -1939,14 +1759,19 @@ class FactoryMainWindow(QMainWindow):
         card_layout.setContentsMargins(16, 16, 16, 16)
         card_layout.setSpacing(12)
         warning = QLabel(
-            "标零会永久改变电机位置基准。执行前请可靠支撑机构，并确认目标关节已经位于"
-            "机械零位。单关节标零和一键标零都会先停止位置保持并失能全部电机。"
+            "标零改变电机位置基准。请可靠支撑机构，确认目标关节处于机械零位。"
+            "雷赛操作会先停保持并失能。自研电机请进入 RP 标零与复核。"
         )
         warning.setObjectName("zeroWarning")
         warning.setWordWrap(True)
         card_layout.addWidget(warning)
         toolbar = QHBoxLayout()
-        batch_label = QLabel("批量危险操作")
+        batch_label = QLabel()
+        batch_label.setTextFormat(Qt.TextFormat.PlainText)
+        def update_serial(*_):
+            batch_label.setText("总成 SN  " + (self.robot_id.text().strip() or "请在首页填写样机编号"))
+        self.robot_id.textChanged.connect(update_serial)
+        update_serial()
         batch_label.setObjectName("sectionTitle")
         toolbar.addWidget(batch_label)
         toolbar.addStretch(1)
@@ -2018,255 +1843,53 @@ class FactoryMainWindow(QMainWindow):
 
     def _show_zero_dialog(self) -> None:
         self._activate_dialog_navigation(5)
-        self.zero_dialog.show()
-        self.zero_dialog.raise_()
-        self.zero_dialog.activateWindow()
+        from .zero_pages import show_zero_page
+        show_zero_page(self)
 
     def resizeEvent(self, event: Any) -> None:
         super().resizeEvent(event)
         if hasattr(self, "_operation_grid"):
-            self._apply_responsive_layout(event.size().width() < 1024)
+            width = event.size().width()
+            self.sample_row.setDirection(
+                QHBoxLayout.Direction.TopToBottom if width < 1410 else QHBoxLayout.Direction.LeftToRight
+            )
+            self.sample_row.setSpacing(0 if width < 1410 else 9)
+            self._apply_responsive_layout(width < 1150)
 
     def _apply_responsive_layout(self, compact: bool) -> None:
         if self._compact_layout is compact:
             return
         self._compact_layout = compact
+        self.navigation.set_compact(compact)
         self.gateway_label.setVisible(not compact)
-        self.platform_identity_label.setVisible(not compact)
+        self.header_robot_label.setVisible(not compact)
+        self.header_module_label.setVisible(not compact)
+        self.account_heading.setVisible(not compact and self.account_button.isChecked())
+        self.motor_firmware_button.setText("电机固件" if compact else "电机版本 / 固件下载")
+        self.bench_button.setVisible(not compact)
+        if not self._platform_operator:
+            self.account_button.setText("登录" if compact else "登录测试平台")
+        self.platform_station_id.setFixedWidth(65 if compact else 86)
 
-        while self._operation_grid.count():
-            self._operation_grid.takeAt(0)
-        for column in range(2):
-            self._operation_grid.setColumnStretch(column, 0)
-        for row in range(6):
-            self._operation_grid.setRowStretch(row, 0)
+        self._arrange_operation_cards(compact)
 
-        if compact:
-            self._operation_grid.setColumnStretch(0, 1)
-            self._operation_grid.addWidget(self.workflow_steps, 0, 0)
-            for row, card in enumerate(self._operation_cards, start=1):
-                self._operation_grid.addWidget(card, row, 0)
-        else:
-            self._operation_grid.setColumnStretch(0, 1)
-            self._operation_grid.setColumnStretch(1, 1)
-            self._operation_grid.addWidget(self.workflow_steps, 0, 0, 1, 2)
-            for row, card in enumerate(self._operation_cards, start=1):
-                self._operation_grid.addWidget(card, row, 0, 1, 2)
-            self._operation_grid.setRowStretch(2, 1)
+    def _arrange_operation_cards(self, compact: bool) -> None:
+        grid = self._operation_grid
+        while grid.count():
+            grid.takeAt(0)
+        columns = 1 if compact else 2
+        grid.setColumnStretch(0, 11)
+        grid.setColumnStretch(1, 0 if compact else 10)
+        grid.setVerticalSpacing(12)
+        grid.addWidget(self.workflow_steps, 0, 0, 1, columns)
+        grid.addWidget(self.connection_status, 1, 0, 1, columns)
+        grid.addWidget(self._operation_cards[0], 2, 0)
+        grid.addWidget(self._operation_cards[1], 3 if compact else 2, 0 if compact else 1)
+        grid.addWidget(self.connection_hint, 4 if compact else 3, 0, 1, columns)
+        grid.setRowStretch(2, 1)
 
     def _apply_style(self) -> None:
         apply_theme(self)
-        return
-        self.setStyleSheet(
-            """
-            * {
-                font-family: "Noto Sans CJK SC", "Microsoft YaHei UI",
-                             "Microsoft YaHei", sans-serif;
-            }
-            QMainWindow { background: #f3f5f8; }
-            QWidget#appRoot, QWidget#appBody, QWidget#tabPage {
-                background: #f3f5f8; color: #263442; font-size: 13px;
-            }
-            QWidget#appHeader {
-                background: #183955; border-bottom: 1px solid #102b42;
-            }
-            QWidget#appHeader QLabel {
-                background: transparent; color: #f4f8fb;
-            }
-            QLabel#brandLogo { background: transparent; }
-            QFrame#headerDivider {
-                color: #8fa5b8; background: #8fa5b8; border: none;
-                min-width: 1px; max-width: 1px;
-            }
-            QLabel#pageTitle { font-size: 19px; font-weight: 700; color: #ffffff; }
-            QLabel#headerMuted { color: #d0dce7; font-size: 12px; }
-            QLabel#muted { color: #5c6874; font-size: 12px; }
-            QLabel#fieldLabel { color: #334155; font-weight: 600; }
-            QLabel#statusWarning {
-                color: #f2f5f7; font-weight: 700; padding: 3px 6px;
-                background: transparent;
-            }
-            QLabel#statusOk {
-                color: #8ddd75; font-weight: 700; padding: 3px 6px;
-                background: transparent;
-            }
-            QLabel#statusError {
-                color: #ffb4a9; font-weight: 700; padding: 3px 6px;
-                background: transparent;
-            }
-            QPushButton#headerActionButton {
-                background: #f7fbff; color: #173a58; border: 1px solid #c7d7e5;
-                min-height: 20px; max-height: 22px; padding: 4px 14px;
-            }
-            QPushButton#headerActionButton:hover { background: #e5f1fb; }
-            QLabel#emergencyWarning {
-                background: #fff5f4; border: 1px solid #f1c4c0; border-radius: 5px;
-                color: #bd2c2c; font-size: 13px; font-weight: 700; padding: 8px 12px;
-            }
-            QLabel#faultBarOk {
-                background: #f5faf5; border: 1px solid #d6e5d7; border-radius: 5px;
-                border-left: 5px solid #3a9250; color: #326a3d; padding: 7px 12px;
-            }
-            QLabel#faultBarError {
-                background: #fff5f4; border: 1px solid #f1c4c0; border-radius: 5px;
-                border-left: 5px solid #d23b36; color: #9f2824; font-weight: 700;
-                padding: 7px 12px;
-            }
-            QLabel#zeroWarning {
-                background: #fff5f4; border: 1px solid #f1c4c0; border-radius: 5px;
-                color: #ad332d; font-weight: 600; padding: 10px 14px;
-            }
-            QLabel#infoPanel {
-                background: #fbfcfd; border: 1px solid #d7dfe7; border-radius: 4px;
-                padding: 7px 10px; color: #3e4b58;
-            }
-            QLabel#summaryPanel {
-                background: #eef5fb; border: 1px solid #cbdce9; border-radius: 4px;
-                padding: 7px 10px; color: #244966; font-weight: 600;
-            }
-            QLabel#workflowSteps {
-                background: #eaf1f7; border: 1px solid #cad8e4; border-radius: 6px;
-                color: #234e70; font-weight: 700; padding: 8px 14px;
-            }
-            QLabel#flowStep {
-                min-height: 36px; color: #526476; background: #f3f6f9;
-                border: 1px solid #dce4eb; border-radius: 7px;
-                padding: 0 10px; font-weight: 700;
-            }
-            QLabel#flowStep[tone="success"] {
-                color: #18754f; background: #edf9f3; border-color: #bfdccf;
-            }
-            QLabel#flowStep[tone="warning"] {
-                color: #8c5b14; background: #fff8eb; border-color: #ebd19f;
-            }
-            QLabel#flowStep[tone="danger"] {
-                color: #a82626; background: #fff3f2; border-color: #f0c3bf;
-            }
-            QLabel#flowArrow { color: #8a98a8; font-size: 18px; font-weight: 700; }
-            QLabel#controlHint {
-                min-height: 28px; color: #607284; background: #f7f9fc;
-                border-radius: 5px; padding: 4px 8px; font-size: 12px;
-            }
-            QFrame#contentCard {
-                background: #ffffff; border: 1px solid #d7dfe7; border-radius: 5px;
-            }
-            QFrame#phasePanel {
-                background: #f8fafc; border: 1px solid #dbe3ea; border-radius: 5px;
-            }
-            QFrame#channelCard {
-                background: #fbfcfe; border: 1px solid #dce4eb; border-radius: 8px;
-            }
-            QLabel#channelTitle {
-                color: #173a58; font-size: 15px; font-weight: 700;
-            }
-            QLabel#channelState { min-height: 23px; color: #536679; font-weight: 600; }
-            QLabel#channelState[tone="success"] { color: #18754f; }
-            QLabel#channelState[tone="warning"] { color: #8c5b14; }
-            QLabel#channelState[tone="danger"] { color: #a82626; }
-            QLabel#channelMetric {
-                color: #203c55; background: #eef4f9; border-radius: 6px;
-                padding: 8px; font-family: "DejaVu Sans Mono", "Noto Sans Mono CJK SC", monospace;
-                font-size: 13px; font-weight: 600;
-            }
-            QLabel#phaseTitle { color: #173a58; font-size: 13px; font-weight: 700; }
-            QDialog#moduleConfigDialog { background: #f3f5f8; color: #263442; }
-            QGroupBox#workflowCard {
-                background: #ffffff; border: 1px solid #d7dfe7; border-radius: 6px;
-                margin-top: 10px; padding: 6px 8px 6px 8px;
-                font-size: 14px; font-weight: 700; color: #173a58;
-            }
-            QGroupBox#workflowCard::title {
-                subcontrol-origin: margin; left: 10px; padding: 0 5px;
-                color: #173a58; background: #f3f5f8;
-            }
-            QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox {
-                background: #ffffff; border: 1px solid #c2cbd4; border-radius: 4px;
-                padding: 3px 6px; min-height: 14px; max-height: 18px;
-                selection-background-color: #2d72b8;
-            }
-            QTextEdit {
-                background: #ffffff; border: 1px solid #c2cbd4; border-radius: 4px;
-                padding: 6px; selection-background-color: #2d72b8;
-            }
-            QTextEdit#zeroLog {
-                background: #fbfcfd; border: 1px solid #d7dfe7; border-radius: 4px;
-                padding: 10px; font-family: "Consolas", "Courier New", monospace;
-            }
-            QPushButton {
-                background: #2e73b9; border: 1px solid #2867a6; border-radius: 4px;
-                padding: 4px 10px; min-height: 16px; max-height: 18px;
-                font-weight: 600; color: #ffffff;
-            }
-            QPushButton:hover { background: #397fc4; }
-            QPushButton:pressed { background: #255f99; }
-            QPushButton:disabled {
-                color: #95a0ac; background: #f0f3f6; border-color: #d6dde5;
-            }
-            QPushButton#primaryButton {
-                background: #2874b9; color: white; border-color: #2367a5;
-            }
-            QPushButton#primaryButton:hover { background: #3381c7; }
-            QPushButton#primaryButton:pressed { background: #225f99; }
-            QPushButton#primaryButton:disabled {
-                background: #a8c2d9; color: #eef5fb; border-color: #a8c2d9;
-            }
-            QPushButton#startButton {
-                background: #2b8a45; color: white; border-color: #24773a;
-                font-size: 14px; min-height: 18px; max-height: 22px; padding: 4px 8px;
-            }
-            QPushButton#startButton:hover { background: #339c50; }
-            QPushButton#startButton:pressed { background: #24773a; }
-            QPushButton#startButton:disabled {
-                background: #9fbfab; color: #eef7f1; border-color: #9fbfab;
-            }
-            QPushButton#dangerButton {
-                background: #c62828; color: white; border-color: #9f1f1f;
-            }
-            QPushButton#dangerButton:hover { background: #d32f2f; }
-            QPushButton#dangerButton:pressed { background: #9f1f1f; }
-            QPushButton#outlineButton {
-                background: #ffffff; color: #334155; border: 1px solid #7e96aa;
-            }
-            QPushButton#outlineButton:hover { background: #edf4fa; color: #173a58; }
-            QPushButton#criticalOutlineButton {
-                background: #ffffff; color: #b22d2d; border: 1px solid #d05a55;
-            }
-            QPushButton#criticalOutlineButton:hover { background: #fff1f0; }
-            QTabWidget#mainTabs::pane {
-                border: 0; background: transparent; top: -1px;
-            }
-            QTabWidget#mainTabs QTabBar::tab {
-                background: #f6f8fa; color: #3d4c5c; border: 1px solid #d5dde5;
-                border-bottom: none; border-top-left-radius: 5px;
-                border-top-right-radius: 5px; padding: 8px 24px;
-                min-width: 92px; margin-right: 4px; font-weight: 600;
-            }
-            QTabWidget#mainTabs QTabBar::tab:selected {
-                background: #245d91; color: #ffffff; border-color: #245d91;
-            }
-            QTabWidget#mainTabs QTabBar::tab:hover:!selected {
-                background: #d7e2ec;
-            }
-            QTableWidget, QTableWidget#motorTable {
-                background: #ffffff; alternate-background-color: #fafcfd;
-                gridline-color: #dde4ea; border: 1px solid #d5dde5;
-                border-radius: 4px; selection-background-color: #dbeafe;
-                selection-color: #0f172a;
-            }
-            QHeaderView::section {
-                background: #f2f5f8; color: #2f4050; padding: 7px;
-                border: none; border-right: 1px solid #d8e0e7;
-                border-bottom: 1px solid #d8e0e7; font-weight: 600;
-            }
-            QStatusBar#appStatusBar {
-                background: #f8fafc; color: #475569; border-top: 1px solid #d5dee8;
-            }
-            QScrollArea#operationScroll, QScrollArea#operationScroll > QWidget > QWidget {
-                background: transparent; border: none;
-            }
-            QWidget#operationContent { background: transparent; }
-            """
-        )
 
     def _setup_network(self) -> None:
         self.websocket = QWebSocket()
@@ -2801,16 +2424,26 @@ class FactoryMainWindow(QMainWindow):
         if isinstance(snapshot.get("snapshot"), Mapping):
             snapshot = dict(snapshot["snapshot"])
         if refresh_state:
+            previous_revision = self._last_snapshot.get("config_revision")
             self._last_snapshot = snapshot
+            self.chain_page.update_snapshot(snapshot)
+            if previous_revision != snapshot.get("config_revision"):
+                if hasattr(self, "zero_preview"):
+                    self.zero_preview.hide()
+                self.zero_dialog.hide()
+                rp_dialog = getattr(self, "_rp_zero_dialog", None)
+                if rp_dialog is not None and not rp_dialog.busy:
+                    rp_dialog.close()
             lease = snapshot.get("lease")
             if (isinstance(lease, Mapping) and lease.get("quarantined") is False
                     and snapshot.get("state") != "closing"):
                 self._station_release_blocked = False
             self._render_platform_presence(snapshot.get("platform"))
-        module_name = self._active_limb or self._selected_limb()
+        module_name = "motor_chain" if snapshot.get("chain") else self._active_limb or self._selected_limb()
         robot_name = self.robot_id.text().strip()
         self.header_module_label.setText(f"当前模块：{limb_label(module_name)}")
-        self.header_robot_label.setText(f"当前样机：{robot_name or '未填写'}")
+        self.header_robot_label.setText("串联测试 · 按电机 ID" if snapshot.get("chain")
+                                        else f"当前样机：{robot_name or '未填写'}")
         motors: Any = snapshot.get("motors")
         if motors is None:
             motors = snapshot.get("motor_status")
@@ -2845,6 +2478,9 @@ class FactoryMainWindow(QMainWindow):
                     for item in configured_motors
                     if isinstance(item, Mapping)
                 ]
+        rp_zero = getattr(self, "_rp_zero_dialog", None)
+        if rp_zero is not None and rp_zero.isVisible():
+            rp_zero.update_live(snapshot, local_gap)
         software_diagnostics = self._software_diagnostics_by_motor(snapshot)
         fault = snapshot.get("global_fault", snapshot.get("fault"))
         fault_stamp = finite_number(fault.get("timestamp_s")) if isinstance(fault, Mapping) else None
@@ -2869,9 +2505,17 @@ class FactoryMainWindow(QMainWindow):
                     for m in motors if isinstance(m, Mapping))
         )
         if refresh_state or not zero_allowed:
-            self.zero_all_button.setEnabled(zero_allowed and bool(motors))
+            rp_mode = self._has_rp(snapshot) and not snapshot.get("chain")
+            self.zero_all_button.setText("RP 标零与复核" if rp_mode else "一键标零全部关节")
+            self.zero_all_button.setEnabled(
+                bool(snapshot.get("config_revision")) and not self._zero_operation_pending
+                if rp_mode else zero_allowed and bool(motors) and not snapshot.get("chain")
+            )
 
         motor_rows: list[tuple[Any, ...]] = []
+        display_samples = []
+        offline = (snapshot.get("connected") is False or
+                   (isinstance(station, Mapping) and station.get("backend_connected") is False))
         motor_tones: dict[tuple[int, int], str] = {}
         zero_rows: list[tuple[Any, ...]] = []
         zero_tones: dict[tuple[int, int], str] = {}
@@ -2912,7 +2556,7 @@ class FactoryMainWindow(QMainWindow):
                 feedback_age = "—"
             else:
                 feedback_age = measured_age if refresh_state else f"≥{measured_age:.3f}"
-            stale = bool(read_error) or measured_age > DISPLAY_STALE_S
+            stale = offline or bool(read_error) or measured_age > DISPLAY_STALE_S
             motor_id = self._pick(motor, "motor_id", "id")
             motor_bus = str(self._pick(motor, "bus", "can", "interface", default="") or "")
             live_diagnostic = str(self._pick(motor, "software_diagnosis", default="正常"))
@@ -2981,6 +2625,10 @@ class FactoryMainWindow(QMainWindow):
                 explicit_error = "—"
                 speed = "—"
             torque_display = "—" if stale else self._pick(motor, "torque", "torque_nm")
+            stamp = finite_number(motor.get("timestamp_s"))
+            if stamp is None:
+                stamp = finite_number(snapshot.get("timestamp_s"))
+            display_samples.append(None if stale or not refresh_state else (stamp, torque_display, robot_name))
             if motor.get("torque_is_estimated") and not stale:
                 if isinstance(torque_display, (int, float)) and math.isfinite(torque_display):
                     torque_display = f"{torque_display:.3f}（估算）"
@@ -3031,6 +2679,8 @@ class FactoryMainWindow(QMainWindow):
                 ("已使能" if drive_enabled else "已失能") if not stale and type(drive_enabled) is bool else "—",
                 f"0x{feedback_header:02X}" if not stale and type(feedback_header) is int else "—",
                 "—" if stale else motor.get("torque_kt_nm_a"),
+                "—" if stale else finite_number(motor.get("motor_current_a")),
+                "—" if stale else finite_number(motor.get("mos_temperature_c")),
             )
             interface = self._pick(motor, "can", "can_interface", "interface", "bus", default=None)
             identity = (str(interface).strip(), str(motor_id).strip()) if interface is not None and motor_id is not None else None
@@ -3059,13 +2709,13 @@ class FactoryMainWindow(QMainWindow):
                     version_status = firmware_failure or ("部分读取" if errors or firmware == "—" else "已读取")
                 else:
                     version_status = {"timeout": "读取超时", "stale": "已过期", "unsupported": "不支持", "unknown": "未知"}.get(status, "未知")
-                offline = (read_error or local_gap > DISPLAY_STALE_S or
+                version_offline = (read_error or local_gap > DISPLAY_STALE_S or
                     (isinstance(station, Mapping) and station.get("backend_connected") is False) or
                     snapshot.get("connected") is False)
-                if not offline and version.get("bound_to_enable") and version.get("active_profile"):
+                if not version_offline and version.get("bound_to_enable") and version.get("active_profile"):
                     version_status = "使能前已读取"
                     protocol_confirmation = f"本次使能已核对（{version['active_profile']}）"
-                elif offline or status == "stale":
+                elif version_offline or status == "stale":
                     version_status = "过期·" + firmware_failure if firmware_failure else "已过期"
                     if numeric_identity != "—":
                         numeric_identity = "过期 · " + numeric_identity
@@ -3141,6 +2791,8 @@ class FactoryMainWindow(QMainWindow):
             if values[4] != "已读取":
                 motor_tones[(row, 4)] = "warning"
         self.motor_table_model.set_rows(motor_rows, tones=motor_tones)
+        self.drive_monitor.ingest(motor_rows, display_samples)
+        self.aging_dashboard.ingest_feedback(motor_rows, display_samples, station_state)
         self.zero_table_model.set_rows(
             zero_rows,
             tones=zero_tones,
@@ -3193,7 +2845,14 @@ class FactoryMainWindow(QMainWindow):
             self.aging_elapsed_label.setText("已运行：00:00:00")
             self.aging_cycle_label.setText("循环：0")
             self.aging_record_label.setText("记录：未开始")
-            self.aging_statistics_model.set_rows(())
+            configured = snapshot.get("configured_motors")
+            self.aging_statistics_model.set_rows([
+                (motor.get("joint_name", "—"), *("—",) * 7)
+                for motor in configured if isinstance(motor, Mapping)
+            ] if isinstance(configured, list) else ())
+            self.quality_line.setText("采样质量  ·  等待记录")
+            set_tone(self.quality_line, "normal")
+            self.aging_dashboard.show_run({}, {}, "", [])
             self.save_csv_button.setEnabled(False)
             self._update_execution_actions(snapshot)
             self.next_run_button.setEnabled(False)
@@ -3220,11 +2879,18 @@ class FactoryMainWindow(QMainWindow):
         )
 
         recording = playback.get("recording")
+        if hasattr(self, "quality_line"):
+            from .run_presentation import render_run_quality
+            render_run_quality(self.quality_line, snapshot, playback, getattr(self, "_execution_history", ()))
         if isinstance(recording, Mapping):
-            if recording.get("active"):
+            if recording.get("error") or (recording.get("durability") or {}).get("error"):
+                record_state = "记录异常"
+            elif recording.get("closing"):
+                record_state = "封存中"
+            elif recording.get("active"):
                 record_state = "记录中"
             elif recording.get("finished"):
-                record_state = "已完成"
+                record_state = "采集结束"
             elif recording.get("enabled"):
                 record_state = "等待开始"
             else:
@@ -3285,6 +2951,9 @@ class FactoryMainWindow(QMainWindow):
             if isinstance(station, Mapping)
             else str(snapshot.get("state", ""))
         ).lower()
+        self.aging_dashboard.show_run(playback, progress, state, [
+            item if isinstance(item, Mapping) else {} for item in joints
+        ])
         next_run_ready = state == "completed"
         self.next_run_button.setText(
             "已准备下一组" if state == "connected" else "准备下一组"
@@ -3306,12 +2975,35 @@ class FactoryMainWindow(QMainWindow):
         )
         sync_state = str((history or {}).get("sync_state") or "local_completed")
         submitted = sync_state in {"pending_review", "approved", "uploaded", "archived", "awaiting_classification"}
-        in_progress = sync_state in {"uploading", "validating", "processing_failed"}
+        history = history or {}
+        waiting = history.get("waiting_for_owner") and not submitted
+        blocked = history.get("failure_kind") in {"evidence", "corrupt", "auth", "permission"}
+        in_progress = sync_state in {"uploading", "validating", "processing_failed", "sync_failed"} or (
+            sync_state == "local_completed" and history.get("queued"))
+        retryable = sync_state in {"sync_failed", "processing_failed"} and not (waiting or blocked)
+        self.retry_upload_button.setEnabled(bool(report_ready and retryable and self._platform_operator))
+        self.review_comment_button.setEnabled(report_ready)
+        self.rebuild_report_button.setEnabled(report_ready and bool(self._platform_operator))
+        self.view_analysis_button.setEnabled(report_ready)
+        if report_ready:
+            next_step = ("请原提交账号登录" if waiting else
+                         history.get("sync_error") if blocked else
+                         "核对回执或重试归档" if retryable else
+                         "查看审批意见" if submitted else
+                         "等待归档" if in_progress else
+                         "按驳回意见重新核实" if sync_state in {"rejected", "needs_verification"} else
+                         "核实后提交" if self._platform_operator else "可先保存草稿，登录后核实提交")
+            text = f"选中记录 {test_id} · SN {history.get('sample_id') or '未记录'} · {next_step}"
+        else:
+            text = "查询未完成，请先刷新执行记录。" if self._history_stale else "请选择一条历史记录，下方操作仅作用于所选记录。"
+        if self.history_target_label.text() != text:
+            self.history_target_label.setText(text)
+            self.history_target_label.setToolTip(str(history.get("sync_error") or history.get("review_reason") or text))
         self.export_bundle_button.setEnabled(report_ready)
         self.view_summary_button.setEnabled(report_ready and not self._execution_summary_loading)
         self.local_correction_button.setEnabled(report_ready and not self._local_correction_pending)
         self.submit_review_button.setEnabled(
-            report_ready and not submitted and not in_progress and not self._submission_review_loading
+            report_ready and not submitted and not in_progress and not waiting and not blocked and not self._submission_review_loading
         )
         self.submit_review_button.setToolTip(
             "该记录已送审或归档，请查看审批意见" if submitted else
@@ -3430,6 +3122,14 @@ class FactoryMainWindow(QMainWindow):
             status = "已就绪：可编辑整组目标角度和移动速度"
         else:
             status = "等待样机配置、连接并使能"
+        if snapshot.get("chain"):
+            self.manual_status_label.setText("请在「电机串联测试」页操作，角度按所选电机 ID 排列。")
+            self.manual_move_button.setEnabled(False)
+            self.manual_current_button.setEnabled(False)
+            self.manual_stop_button.setEnabled(manual_active)
+            self.manual_disable_button.setEnabled(enabled or disable["pending"])
+            self._set_manual_input_enabled(False)
+            return
         self.manual_status_label.setText(status)
         ready = bool(enabled and state == "connected" and entries and not disable["pending"])
         self.manual_current_button.setEnabled(bool(joint_positions))
@@ -3553,6 +3253,15 @@ class FactoryMainWindow(QMainWindow):
             self.global_fault.style().polish(self.global_fault)
 
     @staticmethod
+    def _has_rp(snapshot: Mapping[str, Any], index: int | None = None) -> bool:
+        motors = snapshot.get("configured_motors")
+        return isinstance(motors, list) and any(
+            isinstance(row, Mapping) and row.get("motor_type") == "RP"
+            and (index is None or row.get("index", offset) == index)
+            for offset, row in enumerate(motors)
+        )
+
+    @staticmethod
     def _motor_disable_view(snapshot: Mapping[str, Any]) -> dict[str, Any]:
         report = snapshot.get("motor_disable")
         report = report if isinstance(report, Mapping) else {}
@@ -3594,6 +3303,9 @@ class FactoryMainWindow(QMainWindow):
         messages.extend(name + "：仍使能（新鲜实测反馈），失能待确认" for name in fresh_enabled)
         is_pending = bool(pending or fresh_enabled) or report.get("state") in {"pending", "unconfirmed", "request_failed"}
         confirmed = bool(rows) and all(row.get("state") == "confirmed" for row in rows) and not is_pending
+        if confirmed and FactoryMainWindow._has_rp(snapshot):
+            confirmed = False
+            messages = ["RP 无使能反馈位，请在现场核实失能状态。"]
         if confirmed:
             messages = ["已逐台确认失能：" + "、".join(label(row) for row in rows)]
         return {"pending": is_pending, "confirmed": confirmed,
@@ -3640,8 +3352,11 @@ class FactoryMainWindow(QMainWindow):
         )
         active_config_path = str(snapshot.get("config_path") or "").strip()
         if self._configured and self._active_limb:
+            families = sorted({str(m["motor_type"]) for m in configured_motors
+                               if isinstance(m, Mapping) and m.get("motor_type")}) if active_motor_count else []
+            active_family = " · " + " / ".join(families) if families else ""
             self.active_config_label.setText(
-                f"当前生效：{self._active_limb} · {active_motor_count} 个电机"
+                f"当前生效：{limb_label(self._active_limb)}{active_family} · {active_motor_count} 个电机"
                 + (f"\n{active_config_path}" if active_config_path else "")
             )
         else:
@@ -3696,11 +3411,14 @@ class FactoryMainWindow(QMainWindow):
                 else "未发现"
             )
         )
+        has_rp = self._has_rp(snapshot)
         self.motor_enable_label.setText("使能\n" + (
             "关闭中 · 失能未确认" if closing else
             "失能待确认" if disable["pending"] else
-            "已失能 · 已逐台确认" if disable["confirmed"] else
+            "已失能 · 已逐台确认" if disable["confirmed"] and not has_rp else
             "失能指令已发出" if disable["legacy"] else
+            "已发指令 · RP 无使能位" if has_rp and self._motors_enabled else
+            "RP 无使能位" if has_rp else
             "是" if self._motors_enabled else "否"))
         self.motor_enable_label.setToolTip(disable["tooltip"])
         protection = station.get("protective_damping") if isinstance(station, Mapping) else None
@@ -3714,7 +3432,9 @@ class FactoryMainWindow(QMainWindow):
             + (
                 "关闭中 · 无实时电机反馈" if closing else
                 "失能待确认 · 控制下发已阻止" if disable["pending"] else
-                "失能已逐台确认" if disable["confirmed"] else
+                "失能已逐台确认" if disable["confirmed"] and not has_rp else
+                "RP 无使能位 · 失能指令已发出" if has_rp and disable["legacy"] else
+                "RP 无使能位 · 请核实状态" if has_rp and self._motors_discovered and not self._motors_enabled else
                 "旧协议无使能位 · 失能指令已发出" if disable["legacy"] else
                 "正在确认反馈，保持未使能" if self._motor_discovery_pending else
                 "正在读取固件与协议，保持未使能" if self._motor_protocols_pending(snapshot) else
@@ -3730,7 +3450,7 @@ class FactoryMainWindow(QMainWindow):
         )
         set_tone(
             self.motor_enable_label,
-            "warning" if disable["pending"] or disable["legacy"] else
+            "warning" if has_rp or disable["pending"] or disable["legacy"] else
             "success" if self._motors_enabled or disable["confirmed"] else "warning",
         )
         set_tone(
@@ -3768,6 +3488,9 @@ class FactoryMainWindow(QMainWindow):
             and state in {"disconnected", "connected", "fault", "armed", "completed"}
             and not self._motor_disable_pending
         )
+        if snapshot.get("chain"):
+            self.motor_fault_reset_button.setEnabled(False)
+            self.reset_button.setEnabled(False)
         self.disable_button.setEnabled(self._motors_enabled or self._motor_disable_pending)
         if self._motor_disable_pending:
             self.manual_move_button.setEnabled(False)
@@ -3831,7 +3554,7 @@ class FactoryMainWindow(QMainWindow):
                 not pending and self._configured and (not self._can_connected or command == "failed")))
         )
         self.discover_button.setEnabled(
-            not pending and command != "failed" and fresh and self._configured and self._can_connected
+            not snapshot.get("chain") and not pending and command != "failed" and fresh and self._configured and self._can_connected
             and not self._motors_discovered and not self._motor_discovery_pending
         )
         self._refresh_motor_enable_button(snapshot)
@@ -3854,7 +3577,7 @@ class FactoryMainWindow(QMainWindow):
             label = "3. 确认使能"
         self.enable_motors_button.setText(label)
         self.enable_motors_button.setEnabled(
-            snapshot.get("state") != "closing" and self._can_command_id is None
+            not snapshot.get("chain") and snapshot.get("state") != "closing" and self._can_command_id is None
             and self._motors_discovered and not self._motors_enabled and not reading and not self._motor_enable_pending
             and not self._motor_fault_reset_pending and not self._motor_discovery_pending
             and not self._motor_disable_pending
@@ -3871,7 +3594,9 @@ class FactoryMainWindow(QMainWindow):
 
     def _sync_preflight_controls(self, state: str) -> None:
         reason = ""
-        if self._motor_disable_pending:
+        if self._active_limb == "motor_chain":
+            reason = "串联测试不执行老化轨迹，请在「电机串联测试」页操作。"
+        elif self._motor_disable_pending:
             reason = "失能待确认，控制下发已阻止；请再次点击软件失能。"
         elif self._default_return_pending:
             reason = "正在回默认位，请等待回位完成。"
@@ -3915,6 +3640,57 @@ class FactoryMainWindow(QMainWindow):
         if self._last_snapshot:
             self._sync_state(self._last_snapshot)
 
+    def _choose_deploy_config(self) -> None:
+        from .motor_selection import choose_deploy_module, upload_deploy_module
+        limb = self._selected_limb()
+        module = choose_deploy_module(self.module_config_dialog, limb)
+        if not module:
+            return
+        self._request_config_preview(
+            "导入 RP 整机配置", limb, lambda: upload_deploy_module(self.client, limb, module)
+        )
+
+    def _request_config_preview(self, label, limb, operation, *, station_path=None):
+        if self._configuration_pending or self._preview_pending:
+            return
+        self._preview_generation += 1
+        generation = self._preview_generation
+        family = self.motor_family.currentData()
+        self._preview_pending = True
+        if station_path:
+            self._clear_module_preview()
+            self.config_validation_label.setText(f"正在读取 {station_path}…")
+        self._refresh_configuration_buttons()
+
+        def current():
+            return (not self._closing and self._preview_generation == generation
+                    and self._selected_limb() == limb and self.motor_family.currentData() == family)
+
+        def failed(exc):
+            if current():
+                detail = getattr(exc, "detail", None) or str(exc)
+                self.config_validation_label.setText(f"{label}失败，{station_path or limb} · {detail}")
+
+        def received(payload):
+            if not current():
+                return
+            if station_path:
+                data = payload.get("result", payload) if isinstance(payload, Mapping) else {}
+                from factory_hmi.core.motor_presets import validate_gateway_profile
+                try:
+                    validate_gateway_profile(data, limb, family, station_path)
+                except ValueError as exc:
+                    failed(exc)
+                    return
+            self._config_preview_received(payload, show_dialog=False)
+
+        def finished():
+            if generation == self._preview_generation:
+                self._preview_pending = False
+                self._refresh_configuration_buttons()
+
+        self._run_rest(label, operation, received, quiet=True, on_failure=failed, on_finished=finished)
+
     def _choose_config(self) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "选择电机配置", "", "YAML 配置 (*.yaml *.yml);;所有文件 (*)"
@@ -3924,29 +3700,18 @@ class FactoryMainWindow(QMainWindow):
             if not limb:
                 QMessageBox.warning(self, "未选择部位", "请先在部位下拉框选择总成。")
                 return
-            self.upload_config_button.setEnabled(False)
-            self._run_rest(
-                "导入 YAML",
-                lambda: self.client.config_upload(path, limb),
-                self._config_preview_received,
-                on_finished=lambda: self.upload_config_button.setEnabled(True),
+            self._request_config_preview(
+                "导入 YAML", limb, lambda: self.client.config_upload(path, limb)
             )
 
     def _preview_config(self) -> None:
-        path = self.config_path.text().strip()
         limb = self._selected_limb()
-        if not path or not limb:
-            QMessageBox.warning(self, "信息不完整", "请填写网关配置路径并选择部位。")
-            return
-        self.preview_config_button.setEnabled(False)
-        self._run_rest(
-            "读取 YAML",
-            lambda: self.client.config_preview(path, limb),
-            self._config_preview_received,
-            on_finished=lambda: self.preview_config_button.setEnabled(True),
+        path = self._station_path()
+        self._request_config_preview(
+            "读取网关配置", limb, lambda: self.client.config_preview(path, limb), station_path=path
         )
 
-    def _config_preview_received(self, payload: Any) -> None:
+    def _config_preview_received(self, payload: Any, *, show_dialog: bool = True) -> None:
         data = dict(payload) if isinstance(payload, Mapping) else {}
         result = data.get("result")
         if isinstance(result, Mapping):
@@ -3956,13 +3721,26 @@ class FactoryMainWindow(QMainWindow):
         if not isinstance(motors, list) or not isinstance(groups, list):
             QMessageBox.critical(self, "YAML 无效", "网关未返回有效的电机参数。")
             return
-        self._config_preview = data
         preview_limb = str(data.get("limb", "")).strip()
-        if preview_limb and preview_limb != self._selected_limb():
-            self.limb.setCurrentText(preview_limb)
+        from factory_hmi.core.config import require_supported_limb
+        if preview_limb and preview_limb != require_supported_limb(self._selected_limb()):
+            index = self.limb.findData(preview_limb)
+            if index < 0:
+                QMessageBox.warning(self, "总成不匹配", "无法识别配置中的总成，请检查后重新导入。")
+                return
+            if not self.limb.model().item(index).isEnabled():
+                self.config_validation_label.setText("自研 RP 24 轴使用五轴臂，请检查导入文件。")
+                return
+            from PySide6.QtCore import QSignalBlocker
+            with QSignalBlocker(self.limb):
+                self.limb.setCurrentIndex(index)
+            self._refresh_sample_choices()
+            self._refresh_case_choices()
+        self._config_preview = data
         config_path = str(data.get("config_path", "")).strip()
         if config_path:
             self.config_path.setText(config_path)
+            self.config_path.setToolTip(config_path)
             self.config_path.setCursorPosition(0)
         self._populate_motor_config(motors)
         self._populate_can_bindings(groups)
@@ -3970,12 +3748,13 @@ class FactoryMainWindow(QMainWindow):
             f"已识别 {len(motors)} 个电机、{len(groups)} 个总线组；"
             "请检查参数并选择 CAN。"
         )
-        self.config_summary_label.setText(
-            f"待应用：{limb_label(preview_limb or self._selected_limb())} · "
-            f"{len(motors)} 个电机 · {len(groups)} 个 CAN 总线组"
-        )
+        self.motor_presets.load(data)
+        self._update_module_summary()
+        if hasattr(self, "zero_preview") and self.zero_preview.isVisible():
+            self.zero_preview.refresh()
         self._refresh_configuration_buttons()
-        self._show_module_config_dialog()
+        if show_dialog:
+            self._show_module_config_dialog()
         self._refresh_can_interfaces()
 
     def _populate_motor_config(self, motors: list[Any]) -> None:
@@ -3991,10 +3770,20 @@ class FactoryMainWindow(QMainWindow):
             "kd",
             "sign",
         )
+        from factory_hmi.core.motor_presets import MODELS, model_number
         for row, raw in enumerate(motors):
             motor = raw if isinstance(raw, Mapping) else {}
             for column, key in enumerate(keys):
-                item = QTableWidgetItem(str(motor.get(key, "")))
+                value = motor.get(key, "")
+                if key == "motor_model" and motor.get("motor_type") in MODELS:
+                    vendor = motor["motor_type"]
+                    try:
+                        value = MODELS[vendor][model_number(vendor, value)]
+                    except ValueError:
+                        pass
+                if key == "sign" and value in (-1, 1):
+                    value = int(value)
+                item = QTableWidgetItem(str(value))
                 if column in {0, 1}:
                     item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 if column != 1:
@@ -4060,10 +3849,11 @@ class FactoryMainWindow(QMainWindow):
 
     def _refresh_can_interfaces(self) -> None:
         self.refresh_can_button.setEnabled(False)
+        preview = self._config_preview
         self._run_rest(
             "刷新 CAN",
             self.client.can_interfaces,
-            self._can_interfaces_received,
+            lambda data: self._can_interfaces_received(data) if preview is self._config_preview else None,
             quiet=True,
             on_finished=lambda: self.refresh_can_button.setEnabled(True),
         )
@@ -4130,24 +3920,31 @@ class FactoryMainWindow(QMainWindow):
         item.setText(state)
 
     def _motor_overrides_from_table(self) -> list[dict[str, Any]]:
+        from factory_hmi.core.motor_presets import model_number
         result: list[dict[str, Any]] = []
         for row in range(self.config_motor_table.rowCount()):
             values = [
                 self.config_motor_table.item(row, column).text().strip()
                 for column in range(self.config_motor_table.columnCount())
             ]
+            vendor = values[3].upper()
+            missing = [self.CONFIG_MOTOR_COLUMNS[i] for i in range(2, 9) if not values[i]]
+            if missing:
+                raise ValueError(f"请补全第 {row + 1} 行的{'、'.join(missing)}。")
             result.append(
                 {
                     "index": int(values[0]),
                     "motor_id": int(values[2]),
-                    "motor_type": values[3],
-                    "motor_model": int(values[4]),
+                    "motor_type": vendor,
+                    "motor_model": model_number(vendor, values[4]),
                     "zero_offset": float(values[5]),
                     "kp": float(values[6]),
                     "kd": float(values[7]),
                     "sign": float(values[8]),
                 }
             )
+            if not all(math.isfinite(result[-1][key]) for key in ("zero_offset", "kp", "kd", "sign")) or result[-1]["sign"] not in (-1, 1):
+                raise ValueError(f"第 {row + 1} 行参数须为有限数值，方向须为 ±1。")
         return result
 
     def _bus_bindings_from_table(self) -> list[dict[str, Any]]:
@@ -4180,6 +3977,8 @@ class FactoryMainWindow(QMainWindow):
         self.module_config_dialog.show()
         self.module_config_dialog.raise_()
         self.module_config_dialog.activateWindow()
+        if not self._config_preview and not self._preview_pending:
+            self._preview_config()
 
     def _new_module_window(self) -> None:
         if self._new_window_fd is None:
@@ -4200,33 +3999,71 @@ class FactoryMainWindow(QMainWindow):
             return data
         return self.limb.currentText().strip()
 
+    def _station_path(self) -> str:
+        from factory_hmi.core.config import station_filename
+        return station_filename(self._selected_limb(), self.motor_family.currentData())
+
+    def _update_gateway_source(self) -> None:
+        path = self._station_path()
+        family = self.motor_family.currentData()
+        self.preview_config_button.setText(f"读取网关配置 · {family}")
+        self.preview_config_button.setToolTip(f"读取网关路径 {path}，将替换当前预览。")
+        self.gateway_config_label.setText(
+            f"{self.limb.currentText()}  ·  {self.motor_family.currentText()}  ·  网关文件  {path}"
+        )
+
+    def _update_module_summary(self) -> None:
+        table = self.config_motor_table
+        brands = " / ".join(sorted({table.item(i, 3).text() for i in range(table.rowCount())}))
+        custom = self.config_path.text() != self._station_path() or brands != self.motor_family.currentData()
+        source = "自定义 " if custom else ""
+        self.config_summary_label.setText(
+            f"待应用：{limb_label(self._selected_limb())} · {source}{brands} · "
+            f"{table.rowCount()} 个电机 · {self.can_binding_table.rowCount()} 个 CAN 总线组"
+        )
+        self._update_gateway_source()
+        if custom:
+            self.gateway_config_label.setText(
+                f"自定义预览 · {brands} · {Path(self.config_path.text()).name}    "
+                f"重新读取将恢复 {self._station_path()}"
+            )
+        if "RP" in brands:
+            self.gateway_config_label.setText(
+                self.gateway_config_label.text() + "\nRP 默认型号为推定值，零偏 0、方向 +1 为初始值。真机应用前请逐轴核对。"
+            )
+
+    def _clear_module_preview(self) -> None:
+        path = self._station_path()
+        self._config_preview = {}
+        self.config_path.setText(path)
+        self.config_path.setCursorPosition(0)
+        self.config_path.setToolTip(path)
+        self.config_summary_label.setText(
+            f"待应用：{self.limb.currentText()} · {self.motor_family.currentData()} · 打开模块参数读取配置"
+        )
+        if hasattr(self, "config_motor_table"):
+            self.motor_presets.load(None)
+            self.config_motor_table.setRowCount(0)
+            self.can_binding_table.setRowCount(0)
+            self.config_validation_label.setText("请读取所选工位配置，或导入自定义 YAML。")
+            self.config_validation_label.setToolTip("")
+            self._update_gateway_source()
+
     def _suggest_config(self, limb: str) -> None:
-        suggestions = {
-            "left_arm": "left_arm_motors.yaml",
-            "right_arm": "right_arm_motors.yaml",
-            "left_short_arm": "left_short_arm_motors.yaml",
-            "right_short_arm": "right_short_arm_motors.yaml",
-            "left_leg": "left_leg_motors.yaml",
-            "right_leg": "right_leg_motors.yaml",
-            "left_short_leg": "left_short_leg_motors.yaml",
-            "right_short_leg": "right_short_leg_motors.yaml",
-            "waist_hip": "waist_hip_motors.yaml",
-            "biped_waist": "biped_waist_motors.yaml",
-            "upper_body": "upper_body_motors.yaml",
-        }
-        current = self.config_path.text().strip()
-        if not current or current.startswith("/etc/rp1-factory-hmi/") or (not Path(current).is_absolute() and current in {value.lstrip("/") for value in suggestions.values()}):
-            self.config_path.setText(suggestions.get(limb, current).lstrip("/"))
-            self.config_path.setCursorPosition(0)
-        if self._config_preview and self._config_preview.get("limb") != limb:
-            self._config_preview = {}
-            if hasattr(self, "config_motor_table"):
-                self.config_motor_table.setRowCount(0)
-                self.can_binding_table.setRowCount(0)
-                self.config_validation_label.setText(
-                    "部位已改变，请重新导入或读取 YAML。"
-                )
-                self.config_summary_label.setText(f"待应用：{limb} · 参数尚未载入")
+        from PySide6.QtCore import QSignalBlocker
+        from factory_hmi.core.config import RP_ARM_ALIASES
+        is_rp = self.motor_family.currentData() == "RP"
+        if is_rp and limb in RP_ARM_ALIASES:
+            limb = RP_ARM_ALIASES[limb]
+            with QSignalBlocker(self.limb):
+                self.limb.setCurrentIndex(self.limb.findData(limb))
+        for long_arm in RP_ARM_ALIASES:
+            self.limb.model().item(self.limb.findData(long_arm)).setEnabled(not is_rp)
+        self._preview_generation += 1
+        self._preview_pending = False
+        self._clear_module_preview()
+        if hasattr(self, "zero_preview") and self.zero_preview.isVisible():
+            self.zero_preview.refresh()
         self._refresh_sample_choices()
         self._refresh_case_choices()
         self.configure_button.setText(
@@ -4234,27 +4071,33 @@ class FactoryMainWindow(QMainWindow):
             if self._active_limb and limb == self._active_limb
             else "切换并应用模块"
         )
-        can_apply = bool(self._config_preview) and not self._configuration_pending and self._can_command_id is None
-        self.configure_button.setEnabled(can_apply)
+        self.configure_button.setEnabled(False)
         if hasattr(self, "apply_editor_button"):
-            self.apply_editor_button.setEnabled(can_apply)
+            self._refresh_configuration_buttons()
+            if self.module_config_dialog.isVisible() or (
+                hasattr(self, "zero_preview") and self.zero_preview.isVisible()
+            ):
+                self._preview_config()
 
     def _configure(self) -> None:
-        if self._can_command_id is not None or not self._sample_selection_allowed():
+        if self._configuration_pending or self._preview_pending:
+            return
+        if self._can_command_id is not None:
+            return
+        if not self._sample_selection_allowed(allow_blank=True):
             return
         config_path = self.config_path.text().strip()
-        robot_id = self.robot_id.text().strip()
         limb = self._selected_limb()
-        if not config_path or not robot_id or not limb:
+        if not config_path or not limb:
             QMessageBox.warning(
-                self, "信息不完整", "请选择配置，并填写总成和样机编号。"
+                self, "信息不完整", "请选择配置和总成。"
             )
             return
         if not self._config_preview:
             QMessageBox.warning(
                 self,
                 "尚未识别 YAML",
-                "请先打开“模块参数”弹窗，导入 YAML 或读取网关路径。",
+                "请先打开“模块参数”读取网关配置，或导入 YAML。",
             )
             self._show_module_config_dialog()
             return
@@ -4274,14 +4117,37 @@ class FactoryMainWindow(QMainWindow):
         try:
             bus_bindings = self._bus_bindings_from_table()
             motor_overrides = self._motor_overrides_from_table()
+            from .motor_selection import validate_selection
+            rp_details = validate_selection(
+                motor_overrides, self._config_preview.get("bus_groups", []), bus_bindings,
+                self._config_preview.get("rp_incompatibilities"),
+            )
         except (TypeError, ValueError) as exc:
             QMessageBox.warning(self, "配置参数无效", str(exc))
             self._show_module_config_dialog()
             return
+        if self.backend.currentData() != "fake" and self.motor_presets.needs_review(motor_overrides):
+            if QMessageBox.question(
+                self, "核对新型号参数",
+                "型号或电机 ID 已更改。确认已核对 ID、型号、零偏、Kp、Kd 和方向，且与实物一致？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            ) != QMessageBox.StandardButton.Yes:
+                return
+        if rp_details and self.backend.currentData() != "fake":
+            answer = QMessageBox.question(
+                self, "核对 RP 自研电机",
+                "RP 默认型号为推定值，零偏 0、方向 +1 为台架初值。请逐轴核对实际型号、标定、方向和增益。\n"
+                "RP 无驱动使能反馈位。标零前请核实实际失能，写入后重新上电复核。\n\n"
+                + "\n".join(rp_details) + "\n\n确认参数与现场一致并应用？",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        backend_name = str(self.backend.currentData())
         self._configuration_pending = True
-        self.configure_button.setEnabled(False)
-        self.apply_editor_button.setEnabled(False)
-        self.clear_config_button.setEnabled(False)
+        self._refresh_configuration_buttons()
 
         def apply_configuration() -> Any:
             if switching_live_module:
@@ -4289,7 +4155,7 @@ class FactoryMainWindow(QMainWindow):
             return self.client.configure(
                 config_path,
                 limb,
-                str(self.backend.currentData()),
+                backend_name,
                 bus_bindings=bus_bindings,
                 motor_overrides=motor_overrides,
             )
@@ -4346,7 +4212,16 @@ class FactoryMainWindow(QMainWindow):
     def _refresh_configuration_buttons(self) -> None:
         available = (not self._configuration_pending and self._can_command_id is None
                      and self._last_snapshot.get("state") != "closing")
-        can_apply = bool(self._config_preview) and available
+        self.workflow_steps.refresh(
+            -1 if not available or self._motors_enabled else
+            4 if self._motors_discovered else 3 if self._can_connected else
+            2 if self._configured else 1 if self._config_preview else 0
+        )
+        self.motor_family.setEnabled(not self._configuration_pending)
+        self.limb.setEnabled(not self._configuration_pending)
+        for button in (self.deploy_config_button, self.upload_config_button, self.preview_config_button):
+            button.setEnabled(not self._configuration_pending and not self._preview_pending)
+        can_apply = bool(self._config_preview) and available and not self._preview_pending
         self.configure_button.setEnabled(can_apply)
         self.apply_editor_button.setEnabled(can_apply)
         self.clear_config_button.setEnabled(self._configured and available)
@@ -4374,9 +4249,7 @@ class FactoryMainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         self._configuration_pending = True
-        self.configure_button.setEnabled(False)
-        self.apply_editor_button.setEnabled(False)
-        self.clear_config_button.setEnabled(False)
+        self._refresh_configuration_buttons()
         self._run_rest(
             "清除当前配置",
             self.client.clear_configuration,
@@ -5052,9 +4925,11 @@ class FactoryMainWindow(QMainWindow):
         self.diagnostics_page.revoke()
         station_id = self.platform_station_id.text().strip()
 
+        if station_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", station_id):
+            QMessageBox.warning(self, "台架编号无效", "请填写 1 至 64 位台架编号。")
+            return
+
         def login():
-            if station_id and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", station_id):
-                self.client.set_platform_bench(station_id)
             return self.client.platform_login(username, password, station_id=station_id)
 
         self.platform_login_button.setEnabled(False)
@@ -5065,11 +4940,22 @@ class FactoryMainWindow(QMainWindow):
             on_finished=lambda: self.platform_login_button.setEnabled(True),
         )
 
+    def _replace_platform_session(self, operator, session, bench):
+        self._platform_generation += 1
+        self._platform_operator, self._platform_session, self._platform_bench = operator, session, bench
+        self.account_button.setText("平台账号" if operator else "登录" if self._compact_layout else "登录测试平台")
+        self._samples_online = self._samples_pending = False
+        self._platform_samples = []
+        self._samples_checked_at = 0
+        self._platform_options_received({})
+        self._refresh_sample_choices()
+
     def _refresh_platform_options(self) -> None:
+        generation = self._platform_generation
         self._run_rest(
             "加载平台测试选项",
             self.client.platform_options,
-            self._platform_options_received,
+            lambda payload: self._platform_options_received(payload) if generation == self._platform_generation else None,
             quiet=True,
         )
 
@@ -5088,8 +4974,11 @@ class FactoryMainWindow(QMainWindow):
             self._platform_case_changed(self.platform_case_code.currentIndex())
 
     def _quick_sample_allowed(self, sample: str, limb: str) -> bool:
-        if self.data_domain.currentData() == "FACTORY" or not self._sample_catalog_online():
+        if not self._sample_catalog_online():
             return True
+        if self.data_domain.currentData() == "FACTORY":
+            from factory_hmi.desktop.sample_selector import factory_sample_busy
+            return bool(sample.strip()) and not factory_sample_busy(self._platform_samples, sample)
         from factory_hmi.desktop.sample_selector import sample_choices
         return any(str(item.get("code") or "") == sample and not item.get("running")
                    for item in sample_choices(self._platform_samples, limb))
@@ -5103,9 +4992,15 @@ class FactoryMainWindow(QMainWindow):
         if not self._platform_operator or self._samples_pending:
             return
         self._samples_pending = True
-        self._run_rest("刷新样机编号", self.client.platform_samples, self._platform_samples_received,
-            quiet=True, on_failure=lambda _exc: self._platform_samples_received({"online": False}),
-            on_finished=lambda: setattr(self, "_samples_pending", False))
+        generation = self._platform_generation
+        def receive(payload):
+            if generation == self._platform_generation:
+                self._platform_samples_received(payload)
+
+        self._run_rest("刷新样机编号", self.client.platform_samples, receive,
+            quiet=True, on_failure=lambda _exc: receive({"online": False}),
+            on_finished=lambda: setattr(self, "_samples_pending", False)
+            if generation == self._platform_generation else None)
 
     def _platform_samples_received(self, payload: Any) -> None:
         result = payload.get("result", payload) if isinstance(payload, Mapping) else {}
@@ -5114,10 +5009,15 @@ class FactoryMainWindow(QMainWindow):
         self._samples_checked_at = time.monotonic()
         self._platform_samples = [dict(item) for item in result.get("samples", []) if isinstance(item, Mapping)]
         self._refresh_sample_choices()
+        if not self._samples_online:
+            self.robot_id.setToolTip("样机列表暂不可用，无法核对占用情况。测试先保存在本机。")
 
-    def _sample_selection_allowed(self) -> bool:
+    def _sample_selection_allowed(self, *, allow_blank: bool = False) -> bool:
         self._refresh_sample_choices()
-        if self.robot_id.selection_allowed():
+        if self._platform_operator and self._platform_bench and self.platform_station_id.text().strip().upper() != self._platform_bench:
+            QMessageBox.warning(self, "台架已变更", "请先使用当前台架重新登录，确认工位上报后再测试。")
+            return False
+        if (allow_blank and not self.robot_id.text().strip()) or self.robot_id.selection_allowed():
             return True
         QMessageBox.warning(self, "样机不可选", "请选择当前部位的后台样机编号；标记“在运行”的样机不可选择。")
         return False
@@ -5126,13 +5026,14 @@ class FactoryMainWindow(QMainWindow):
         if not isinstance(platform, Mapping):
             return
         operator = str(platform.get("operator") or "")
-        changed = self._platform_operator != operator
-        self._platform_operator = operator
-        if changed:
+        session = str(platform.get("session_key") or "")
+        if (self._platform_operator, self._platform_session) != (operator, session):
             self.diagnostics_page.revoke()
-            if not operator:
-                self._samples_online = False
+            self._update_generation += 1
+            self._replace_platform_session(operator, session, str(platform.get("bench_id") or ""))
             self._refresh_platform_samples()
+            self._refresh_platform_options()
+            self._refresh_execution_history()
         self.platform_logout_button.setEnabled(bool(operator))
         self.software_update_button.setEnabled(bool(operator) and not self._update_pending and not self._update_download_pending)
         presence = platform.get("presence")
@@ -5143,6 +5044,22 @@ class FactoryMainWindow(QMainWindow):
             label = f"平台账号：{operator}（{status}）"
         else:
             label = f"平台账号：{operator}（已登录）"
+        delivery = platform.get("delivery") or {}
+        queue = delivery.get("queue") or {}
+        transfer = delivery.get("transfer") or {}
+        if operator and delivery:
+            if not delivery.get("running") or delivery.get("poll_error"):
+                label += " · 归档异常"
+            elif queue.get("failed"):
+                label += f" · 异常 {queue['failed']}"
+            elif queue.get("pending"):
+                label += f" · 未结 {queue['pending']}"
+        self.platform_identity_label.setToolTip(
+            f"工位 {self._platform_bench or '未绑定'} · 归档未结 {queue.get('pending', '待查')} · "
+            f"待原账号 {queue.get('other_owner', '待查')} · 异常 {queue.get('failed', '待查')}"
+            + (f"\n已确认 {transfer.get('confirmed')} / {transfer.get('size')} 字节" if transfer else "")
+            + ("\n" + str(delivery.get("poll_error")) if delivery.get("poll_error") else "")
+            + ("\n" + str(presence.get("last_error") or "") if isinstance(presence, Mapping) else ""))
         self.platform_identity_label.setText(label)
 
     def _platform_logout(self) -> None:
@@ -5289,11 +5206,12 @@ class FactoryMainWindow(QMainWindow):
             if isinstance(result, Mapping)
             else self.platform_username.text().strip()
         )
-        self._platform_operator = operator
-        self._samples_online = True
-        self._samples_checked_at = time.monotonic()
+        self._replace_platform_session(operator, str(result.get("session_key") or ""), str(result.get("station_id") or ""))
+        if self._platform_bench:
+            self.platform_station_id.setText(self._platform_bench)
         self._refresh_platform_samples()
         self.platform_password.clear()
+        self.account_button.setChecked(False)
         self.platform_identity_label.setText(f"平台账号：{operator}（已登录）")
         self.platform_logout_button.setEnabled(True)
         self.statusBar().showMessage("平台登录信息仅保存在网关内存中。", 8000)
@@ -5398,7 +5316,10 @@ class FactoryMainWindow(QMainWindow):
         location.setCursorPosition(0)
         location.setToolTip(package_path)
         layout.addWidget(location)
-        hint = QLabel("安装包已保存。当前尚未接通可信设备停机证明，自动安装不可用；请由维护人员按受保护更新流程处理。检查或下载失败不影响正常测试。", dialog)
+        delivery = ((self._last_snapshot.get("platform") or {}).get("delivery") or {})
+        pending = (delivery.get("queue") or {}).get("pending", "待核对")
+        hint = QLabel(f"安装包已保存。归档未结 {pending}。当前尚未接通可信设备停机证明，自动安装不可用。"
+                      "请由维护人员核对停机、失能及 PLC 总停反馈，保护原记录和队列。安装后复核实际进程版本、启动时间及健康状态。", dialog)
         hint.setWordWrap(True)
         layout.addWidget(hint)
         actions = QHBoxLayout()
@@ -5478,6 +5399,10 @@ class FactoryMainWindow(QMainWindow):
             filters = self._history_date_query()
         except ValueError as exc:
             self._history_generation += 1
+            self._history_stale = True
+            self._history_followup = None
+            self.execution_history_table.clearSelection()
+            self._update_execution_actions()
             self.history_count_label.setText(str(exc))
             self.export_history_csv_button.setEnabled(False)
             self.refresh_history_button.setEnabled(True)
@@ -5486,6 +5411,15 @@ class FactoryMainWindow(QMainWindow):
             return
         self._history_generation += 1
         generation = self._history_generation
+        if filters != self._history_filters or offset != self._history_offset:
+            self._history_stale = True
+            self.execution_history_table.clearSelection()
+            self._update_execution_actions()
+        self._history_followup = None
+        if self._history_inflight >= 3:
+            self._history_followup = offset
+            return
+        self._history_inflight += 1
         self.refresh_history_button.setEnabled(False)
         self.export_history_csv_button.setEnabled(False)
         self.history_previous_button.setEnabled(False)
@@ -5498,7 +5432,18 @@ class FactoryMainWindow(QMainWindow):
             self._history_offset = offset
             self._execution_history_received(payload)
 
+        def failed(_exc):
+            if generation == self._history_generation:
+                self._history_stale = True
+                self.execution_history_table.clearSelection()
+                self._update_execution_actions()
+                self.history_count_label.setText("查询失败，下方为旧数据，请刷新")
+
         def finished() -> None:
+            self._history_inflight -= 1
+            if self._history_followup is not None:
+                self._load_execution_history(self._history_followup)
+                return
             if generation != self._history_generation:
                 return
             self.refresh_history_button.setEnabled(True)
@@ -5511,11 +5456,12 @@ class FactoryMainWindow(QMainWindow):
             lambda: self.client.execution_history(limit=100, offset=offset, **filters),
             received,
             quiet=True,
-            on_finished=finished,
+            on_finished=finished, on_failure=failed,
         )
 
     def _execution_history_received(self, payload: Any) -> None:
         selected_test_id = self._selected_test_id()
+        self._history_stale = False
         items = payload.get("items", []) if isinstance(payload, Mapping) else []
         self._execution_history = [
             dict(item) for item in items if isinstance(item, Mapping)
@@ -5527,6 +5473,10 @@ class FactoryMainWindow(QMainWindow):
         for row, item in enumerate(self._execution_history):
             sync_state = str(item.get("sync_state") or "local_completed")
             sync_label = SYNC_LABELS.get(sync_state, sync_state)
+            if sync_state == "local_completed":
+                sync_label = "已入队" if item.get("queued") else "本机未提交"
+            if item.get("waiting_for_owner") and sync_state not in {"approved","uploaded","archived"}:
+                sync_label += " · 待原账号"
             started = instant(item.get("started_at"))
             correction = item.get('local_correction') or {}
             factory_record = item.get("data_domain") == "FACTORY"
@@ -5555,6 +5505,7 @@ class FactoryMainWindow(QMainWindow):
             elif item.get('local_correction_error'):
                 table.item(row, 7).setToolTip(item['local_correction_error'])
             code_item = table.item(row, 0)
+            code_item.setData(Qt.ItemDataRole.UserRole, str(item.get("test_id") or ""))
             code_item.setToolTip(
                 ("平台正式单号" if item.get("execution_code_confirmed") else "审批前预编号；正式单号以批准发布回执为准")
                 + f"\n本地记录：{item.get('test_id', '')}"
@@ -5581,6 +5532,18 @@ class FactoryMainWindow(QMainWindow):
         self.history_count_label.setText(f"{period} · 共 {self._history_total} 条，显示 {first}–{last} 条")
         ledger_error = str(payload.get("ledger_error") or "") if isinstance(payload, Mapping) else ""
         ledger_path = str(payload.get("ledger_path") or "") if isinstance(payload, Mapping) else ""
+        if hasattr(self, "queue_summary"):
+            counts = payload.get("report_progress") if isinstance(payload, Mapping) else None
+            if counts is None or counts.get("unavailable"):
+                self.queue_summary.setText("本机报告队列暂不可查，请刷新执行记录")
+                set_tone(self.queue_summary, "danger")
+            else:
+                self.queue_summary.setText(
+                    f"本机全部报告  ·  排队 {counts.get('pending', 0)}    生成 {counts.get('running', 0)}"
+                    f"    封存 {counts.get('publishing', 0)}    取消中 {counts.get('cancelling', 0)}"
+                    f"    失败 {counts.get('failed', 0)}    记录预留 {counts.get('reserved', 0)/1024**3:.2f} GiB"
+                )
+                set_tone(self.queue_summary, "danger" if counts.get("failed") else "normal")
         self.history_count_label.setToolTip(f"完整本地执行台账：{ledger_path}" + (f"\n台账写入失败：{ledger_error}" if ledger_error else ""))
         if ledger_error:
             self.history_count_label.setText(self.history_count_label.text() + " · 台账写入失败")
@@ -5599,8 +5562,7 @@ class FactoryMainWindow(QMainWindow):
         self._run_rest("打开本机曲线", self.client.preview_launch, opened, quiet=True)
 
     def _open_execution_directory(self) -> None:
-        row = self.execution_history_table.currentRow()
-        test_id = str(self._execution_history[row].get("test_id") or "") if 0 <= row < len(self._execution_history) else ""
+        test_id = self._selected_test_id()
 
         def received(payload: Any) -> None:
             result = payload.get("result", {}) if isinstance(payload, Mapping) else {}
@@ -5632,16 +5594,18 @@ class FactoryMainWindow(QMainWindow):
                        lambda path: self.statusBar().showMessage(f"筛选范围的全部执行记录已导出：{path}", 8000), on_finished=finished)
 
     def _selected_execution(self) -> dict[str, Any] | None:
-        row = self.execution_history_table.currentRow()
-        if 0 <= row < len(self._execution_history):
-            return self._execution_history[row]
-        if self._history_filters or self._history_offset:
-            # With an explicit query/page, record actions must not silently
-            # target a current run which is absent from the visible results.
+        table = self.execution_history_table
+        if self._history_stale:
             return None
-        test_id = str(self.test_id.property("record_id") or self.test_id.text()).strip()
-        return next((item for item in self._execution_history if item.get("test_id") == test_id),
-            {"test_id": test_id} if test_id else None)
+        rows = table.selectionModel().selectedRows()
+        if len(rows) != 1:
+            return None
+        row = rows[0].row()
+        if not 0 <= row < len(self._execution_history) or table.isRowHidden(row):
+            return None
+        item = self._execution_history[row]
+        key = rows[0].data(Qt.ItemDataRole.UserRole)
+        return item if key and key == item.get("test_id") else None
 
     def _selected_test_id(self) -> str:
         item = self._selected_execution()
@@ -5678,6 +5642,9 @@ class FactoryMainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("历史 CSV 补录信息")
         form = QFormLayout(dialog)
+        hint = QLabel("补录仅在本机生成历史记录，不补造运行事实。需另行登录并核实提交，获批准前不进入正式统计。")
+        hint.setWordWrap(True)
+        form.addRow(hint)
         name, actual_object, tester = QLineEdit(), QLineEdit(), QLineEdit()
         station = QLineEdit(self.platform_station_id.text().strip().upper())
         form.addRow(QLabel(f"已选择 {len(paths)} 个文件。信息只用于本批本地补录；每条记录仍需核实后提交。"))
@@ -5767,7 +5734,8 @@ class FactoryMainWindow(QMainWindow):
         profile = quality.get("profile")
         profile = profile if isinstance(profile, Mapping) else {}
         label = quality_status_label(str(quality.get("status")), profile.get("basis_kind"))
-        lines = [f"本地记录 {test_id}"]
+        from .run_presentation import observation_lines
+        lines = [f"本地记录 {test_id}", *observation_lines(summary)]
         if quality:
             lines.extend(["", f"工厂质量筛查：{label}", str(quality.get("reason") or "暂无工厂质量判定")])
         if profile:
@@ -5841,8 +5809,31 @@ class FactoryMainWindow(QMainWindow):
             return
         dialog = QDialog(self)
         dialog.setWindowTitle("核实并提交")
-        dialog.resize(720, 560)
+        dialog.resize(760, 660)
         form = QFormLayout(dialog)
+        context = summary.get("review_context") or {}
+        confirmation = summary.get("confirmation") or {}
+        if context and (context.get("test_id") != test_id or test_id != self._selected_test_id()):
+            QMessageBox.warning(self, "记录已变更", "请重新选中记录并核实。")
+            return
+        actor = confirmation.get("expected_operator") or ""
+        key = (test_id, confirmation.get("record_version"), actor)
+        detail = QLabel(f"记录 {test_id} · 原始 SN {context.get('sample_id') or '未记录'} · 已核实版本 {context.get('review_revision', 0)}"
+                        f"\n提交账号 {actor or '离线，仅保存草稿'} · 登录台架 {confirmation.get('expected_bench') or '未绑定'} · 人工结论不代表批准")
+        detail.setTextFormat(Qt.TextFormat.PlainText)
+        detail.setWordWrap(True)
+        form.addRow(detail)
+        from .run_presentation import observation_lines
+        observations = observation_lines(summary)
+        if observations:
+            fault = (summary.get("local_observations") or {}).get("fault")
+            caption = QLabel(observations[0])
+            caption.setTextFormat(Qt.TextFormat.PlainText)
+            caption.setObjectName("qualityLine")
+            caption.setWordWrap(True)
+            caption.setToolTip("\n".join(observations))
+            set_tone(caption, "danger" if fault else "normal")
+            form.addRow(caption)
         selected = next((item for item in self._execution_history if item.get("test_id") == test_id), {})
         correction = selected.get('local_correction') or {}
         if correction:
@@ -5867,9 +5858,11 @@ class FactoryMainWindow(QMainWindow):
         actual_object = QLineEdit(str(selected.get("actual_object") or selected.get("sample_id") or ""))
         outcome = QComboBox()
         outcome.addItems(("请选择人工结论", "成功", "失败", "中止"))
-        data = QTextEdit(measured_lines(summary or None))
+        data = QTextEdit()
+        data.setPlainText(measured_lines(summary or None))
         data.setReadOnly(True)
-        analysis = QTextEdit(analysis_text(summary))
+        analysis = QTextEdit()
+        analysis.setPlainText(analysis_text(summary))
         analysis.setReadOnly(True)
         notes = QTextEdit()
         notes.setPlainText(str(selected.get('notes') or ''))
@@ -5912,33 +5905,63 @@ class FactoryMainWindow(QMainWindow):
         ok_button = buttons.button(QDialogButtonBox.StandardButton.Ok)
         if ok_button is not None:
             ok_button.setText("确认按原始SN关联提交" if correction and selected.get('sample_id') != correction['original'].get('sample_id') else "确认提交")
-        buttons.accepted.connect(dialog.accept)
+        draft = self._review_drafts.get(key)
+        if draft:
+            tester.setText(draft["tester"])
+            name.setText(draft["test_name"])
+            actual_object.setText(draft["actual_object"])
+            notes.setPlainText(draft["notes"])
+            discrepancy.setPlainText(draft["discrepancy_reason"])
+            outcome.setCurrentText(draft["outcome"])
+            bench.setCurrentIndex(max(0, bench.findData(draft["station_id"])))
+            detail.setText(detail.text() + " · 已恢复本窗口草稿")
+
+        def values():
+            return dict(tester=tester.text(), station_id=str(bench.currentData() or ""),
+                outcome=outcome.currentText(), notes=notes.toPlainText(), test_name=name.text(),
+                actual_object=actual_object.text(), discrepancy_reason=discrepancy.toPlainText())
+
+        def save_draft():
+            self._review_drafts[key] = values()
+            detail.setText("草稿仅保存在当前窗口，关闭上位机后失效。\n" + detail.text().split("失效。\n")[-1])
+
+        def submit():
+            if (not actor or actor != self._platform_operator
+                or self._platform_session != confirmation.get("expected_session")
+                or self._platform_bench != confirmation.get("expected_bench")
+                or self._selected_test_id() != test_id):
+                QMessageBox.warning(dialog, "请重新核实", "账号、工位或所选记录已变化，请重新打开核实窗口。")
+                return
+            try:
+                review_package(**values(), bench=bench.currentText(), summary=summary)
+            except ValueError as exc:
+                QMessageBox.warning(dialog, "核实信息不完整", str(exc))
+                return
+            save_draft()
+            dialog.accept()
+
+        buttons.addButton("保存本窗口草稿", QDialogButtonBox.ButtonRole.ActionRole).clicked.connect(save_draft)
+        if ok_button is not None:
+            ok_button.setEnabled(bool(actor and confirmation.get("expected_session")))
+        buttons.accepted.connect(submit)
         buttons.rejected.connect(dialog.reject)
         form.addRow(buttons)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
-        try:
-            package = review_package(
-                tester=tester.text(),
-                bench=bench.currentText(), station_id=str(bench.currentData() or ""),
-                outcome=outcome.currentText(),
-                notes=notes.toPlainText(),
-                summary=summary or None,
-                discrepancy_reason=discrepancy.toPlainText(), test_name=name.text(), actual_object=actual_object.text(),
-            )
-        except ValueError as exc:
-            QMessageBox.warning(self, "核实信息不完整", str(exc))
-            return
+        package = review_package(**values(), bench=bench.currentText(), summary=summary)
+
+        def saved(result):
+            self._review_drafts.pop(key, None)
+            self._submission_action_ok(self._review_saved_message(result))
+
         self._run_rest(
             "提交核实",
             lambda: self.client.submit_execution(
-                test_id,
-                package["submission_reason"],
-                verified_status=package["verified_status"],
-                operator_summary=package["operator_summary"],
-                review=package,
+                test_id, package["submission_reason"], verified_status=package["verified_status"],
+                operator_summary=package["operator_summary"], review=package, confirmation=confirmation,
             ),
-            lambda result: self._submission_action_ok(self._review_saved_message(result)),
+            saved,
+            on_failure=lambda _exc: self._refresh_execution_history(),
         )
 
     @staticmethod
@@ -6025,7 +6048,7 @@ class FactoryMainWindow(QMainWindow):
         state = str(item.get("sync_state") or "local_completed")
         reason = str(item.get("review_reason") or "暂无审批意见")
         error = str(item.get("sync_error") or "")
-        message = f"状态：{state}\n审批意见：{reason}"
+        message = f"记录 {item['test_id']} · 版本 {item.get('submission_revision') or '未送审'}\n状态：{SYNC_LABELS.get(state, state)}\n审批意见：{reason}"
         if error:
             message += f"\n同步错误：{error}"
         QMessageBox.information(self, "审批意见", message)
@@ -6131,7 +6154,8 @@ class FactoryMainWindow(QMainWindow):
             if answer != QMessageBox.StandardButton.Yes:
                 return
             completion_mode, parking_confirmed = "mujoco_hanging", True
-        self._save_local_bench()
+        if not self._platform_operator:
+            self._save_local_bench()
         catalog_case = next((row for row in self._platform_cases if row.get("code") == case_code), {})
         case_version = context.get("test_case_version") or context.get("version") or catalog_case.get("version")
         if not case_version:
@@ -6400,7 +6424,22 @@ class FactoryMainWindow(QMainWindow):
         if isinstance(index, int) and isinstance(label, str):
             self._start_zero_for_motor(index, label)
 
+    def _zero_identity(self):
+        from uuid import uuid4
+        serial = self.robot_id.text().strip()
+        revision = self._last_snapshot.get("config_revision")
+        if not revision or not serial:
+            QMessageBox.warning(self, "确认总成", "请先应用模块并在首页填写整条手臂或腿的总成 SN。")
+            return None
+        if not self._sample_selection_allowed():
+            return None
+        return {"robot_id": serial, "revision": revision, "request_id": uuid4().hex}
+
     def _start_zero_for_motor(self, motor_index: int, label: str) -> None:
+        if self._has_rp(self._last_snapshot, motor_index):
+            from .rp_zero_dialog import open_rp_zero
+            open_rp_zero(self, self._last_snapshot, [motor_index])
+            return
         if not self._motors_discovered:
             QMessageBox.warning(
                 self,
@@ -6425,11 +6464,14 @@ class FactoryMainWindow(QMainWindow):
 
         if self._zero_operation_pending:
             return
+        assembly = self._zero_identity()
+        if not assembly:
+            return
         answer = QMessageBox.warning(
             self,
             "确认单关节标零",
             (
-                f"确认将当前姿态写为该关节的零位？\n\n{label}\n\n"
+                f"总成 SN  {assembly['robot_id']}\n确认将当前姿态写为该关节的零位？\n\n{label}\n\n"
                 "标零前会停止位置保持并失能全部电机，完成后保持失能。"
                 "请先可靠支撑机构，并确认所选关节已位于机械零位。"
             ),
@@ -6438,23 +6480,37 @@ class FactoryMainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        if (assembly["robot_id"] != self.robot_id.text().strip()
+                or assembly["revision"] != self._last_snapshot.get("config_revision")):
+            QMessageBox.warning(self, "总成已变更", "请重新确认总成 SN 和模块配置，未发送指令。")
+            return
         self._zero_operation_pending = True
         self._render_snapshot(dict(self._last_snapshot))
         self._run_rest(
             f"标零 {label}",
-            lambda: self.client.zero_motor(int(motor_index)),
+            lambda: self.client.zero_motor(int(motor_index), assembly=assembly),
             lambda payload: self._direct_zero_succeeded(payload, label),
             on_finished=self._direct_zero_finished,
         )
 
     def _zero_all_motors(self) -> None:
+        if self._has_rp(self._last_snapshot):
+            from .rp_zero_dialog import open_rp_zero
+            rows = self._last_snapshot.get("configured_motors") or []
+            open_rp_zero(self, self._last_snapshot, [
+                m["index"] for m in rows if m.get("motor_type") == "RP" and "index" in m
+            ])
+            return
         if self._zero_operation_pending or not self._motors_discovered:
+            return
+        assembly = self._zero_identity()
+        if not assembly:
             return
         answer = QMessageBox.warning(
             self,
             "确认一键标零全部关节",
             (
-                "确认将所有关节的当前位置同时写为零位？\n\n"
+                f"总成 SN  {assembly['robot_id']}\n确认将所有关节的当前位置同时写为零位？\n\n"
                 "该操作不可撤销。系统会停止位置保持、失能全部电机并逐个写入零位，"
                 "完成后继续保持失能。请先可靠支撑整个机构，并确认每个关节均已在机械零位。"
             ),
@@ -6463,11 +6519,15 @@ class FactoryMainWindow(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
+        if (assembly["robot_id"] != self.robot_id.text().strip()
+                or assembly["revision"] != self._last_snapshot.get("config_revision")):
+            QMessageBox.warning(self, "总成已变更", "请重新确认总成 SN 和模块配置，未发送指令。")
+            return
         self._zero_operation_pending = True
         self._render_snapshot(dict(self._last_snapshot))
         self._run_rest(
             "一键标零全部关节",
-            self.client.zero_all_motors,
+            lambda: self.client.zero_all_motors(assembly=assembly),
             lambda payload: self._direct_zero_succeeded(payload, "全部关节"),
             on_finished=self._direct_zero_finished,
         )
@@ -6765,6 +6825,7 @@ class FactoryMainWindow(QMainWindow):
         self._lease_heartbeat.stop()
         self.plc_page.shutdown()
         self.quick_page.stop()
+        self.chain_page.shutdown()
         self.sample_timer.stop()
         self.reconnect_timer.stop()
         self.snapshot_timer.stop()

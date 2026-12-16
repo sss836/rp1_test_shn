@@ -1,6 +1,7 @@
 """Platform connection diagnostics cross the local gateway without secrets."""
 
-from fastapi.testclient import TestClient
+import asyncio
+import httpx
 
 from factory_hmi.gateway.app import GatewayRuntime, create_app
 from factory_hmi.sync.reliability_platform import PlatformLoginError
@@ -22,17 +23,29 @@ def test_gateway_reports_effective_target_and_safe_tls_failure(tmp_path, monkeyp
 
     monkeypatch.setattr(GatewayRuntime, "platform_login", fail_login)
     app = create_app(data_root=tmp_path / "data")
-    client = TestClient(app)  # No lifespan, worker or device startup.
+    async def exercise():
+        # No lifespan, worker, device or socket startup. Keep a timer in this
+        # socketless event loop to dispatch threadpool completions promptly.
+        async def pulse():
+            while True:
+                await asyncio.sleep(.01)
+        timer = asyncio.create_task(pulse())
+        try:
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app), base_url="http://isolated") as client:
+                assert (await client.get("/api/v1/health")).json()["platform_connection"] == connection
+                return await client.post("/api/v1/platform/login", json={
+                    "username": "synthetic-operator", "password": "synthetic-password",
+                })
+        finally:
+            timer.cancel()
+            await asyncio.gather(timer, return_exceptions=True)
+
     try:
-        assert client.get("/api/v1/health").json()["platform_connection"] == connection
-        response = client.post("/api/v1/platform/login", json={
-            "username": "synthetic-operator", "password": "synthetic-password",
-        })
+        response = asyncio.run(exercise())
         assert response.status_code == 502
         assert response.json()["detail"]["code"] == "platform_certificate_failed"
         assert response.json()["detail"]["platform_origin"] == connection["platform_origin"]
         assert "synthetic-password" not in response.text
         assert str(tmp_path) not in response.text
     finally:
-        client.close()
         app.state.runtime.close()

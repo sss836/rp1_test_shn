@@ -2,7 +2,7 @@
 import math
 
 import pytest
-from PySide6.QtCore import QTimer, Qt
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer, Qt
 from PySide6.QtWebSockets import QWebSocket
 from PySide6.QtWidgets import QApplication
 
@@ -26,6 +26,8 @@ def window(monkeypatch):
     yield result
     result.plc_page.stop()
     result.deleteLater()
+    # Do not leave this mocked station pending in the next test’s Qt event loop.
+    QCoreApplication.sendPostedEvents(result, QEvent.Type.DeferredDelete)
     assert application is not None
 
 

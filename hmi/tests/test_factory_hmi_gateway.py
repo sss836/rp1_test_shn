@@ -254,10 +254,14 @@ class GatewayApiTests(unittest.TestCase):
                 json={"physical_estop_confirmed": True},
             )
 
+            assembly = {"robot_id": "ARM-002", "request_id": "a"*32,
+                        "revision": configured.json()["snapshot"]["config_revision"]}
+            refused = client.post("/api/v1/zero/motor", headers=headers, json={"motor_index":2})
+            self.assertEqual(refused.status_code, 409, refused.text)
             single = client.post(
                 "/api/v1/zero/motor",
                 headers=headers,
-                json={"motor_index": 2},
+                json={"motor_index": 2, "assembly": assembly},
             )
             self.assertEqual(single.status_code, 200, single.text)
             self.assertEqual(
@@ -268,9 +272,13 @@ class GatewayApiTests(unittest.TestCase):
                 single.json()["snapshot"]["station"]["motors_enabled"]
             )
 
+            self.assertEqual(single.json()["result"]["assembly_sn"], "ARM-002")
+            duplicate = client.post("/api/v1/zero/all", headers=headers, json=assembly)
+            self.assertEqual(duplicate.status_code, 409, duplicate.text)
             all_motors = client.post(
                 "/api/v1/zero/all",
                 headers=headers,
+                json={**assembly, "request_id":"b"*32},
             )
             self.assertEqual(all_motors.status_code, 200, all_motors.text)
             self.assertEqual(

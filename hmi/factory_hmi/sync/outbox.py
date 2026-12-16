@@ -61,6 +61,7 @@ class OutboxItem:
     submission_owner: str = ""
     submission_revision: int = 0
     submission_payload: str = ""
+    failure_kind: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -115,6 +116,8 @@ class Outbox:
                 );
                 CREATE INDEX IF NOT EXISTS execution_outbox_due
                 ON execution_outbox(state, next_attempt_at);
+                CREATE INDEX IF NOT EXISTS execution_outbox_test_time
+                ON execution_outbox(test_id, updated_at DESC);
                 CREATE TABLE IF NOT EXISTS legacy_summary_recovery (
                     execution_uuid TEXT NOT NULL REFERENCES execution_outbox(execution_uuid),
                     payload_sha256 TEXT NOT NULL,
@@ -138,6 +141,8 @@ class Outbox:
                 connection.execute("ALTER TABLE execution_outbox ADD COLUMN submission_revision INTEGER NOT NULL DEFAULT 0")
             if "submission_payload" not in columns:
                 connection.execute("ALTER TABLE execution_outbox ADD COLUMN submission_payload TEXT NOT NULL DEFAULT ''")
+            if "failure_kind" not in columns:
+                connection.execute("ALTER TABLE execution_outbox ADD COLUMN failure_kind TEXT NOT NULL DEFAULT ''")
             if recover_interrupted:
                 self._recover_interrupted(connection)
 
@@ -185,7 +190,7 @@ class Outbox:
             "remote_state",
             "created_at",
             "updated_at",
-            "execution_code",
+            "execution_code", "submission_owner", "submission_revision", "submission_payload", "failure_kind",
         )
         column_list = ", ".join(columns)
         with self._lock:
@@ -203,14 +208,16 @@ class Outbox:
                         "PRAGMA legacy_outbox.table_info(execution_outbox)"
                     )
                 }
-                missing = set(columns) - available - {"execution_code"}
+                missing = set(columns) - available - {
+                    "execution_code", "submission_owner", "submission_revision", "submission_payload", "failure_kind"
+                }
                 if missing:
                     raise ValueError(
                         f"legacy outbox is missing columns: {sorted(missing)}"
                     )
                 connection.execute("BEGIN IMMEDIATE")
                 source_columns = ", ".join(
-                    name if name in available else "'' AS execution_code"
+                    name if name in available else ("0" if name == "submission_revision" else "''")
                     for name in columns
                 )
                 cursor = connection.execute(
@@ -251,12 +258,16 @@ class Outbox:
             submission_owner=str(row["submission_owner"]),
             submission_revision=int(row["submission_revision"]),
             submission_payload=str(row["submission_payload"]),
+            failure_kind=str(row["failure_kind"]),
         )
 
     def enqueue(
         self,
         manifest: Mapping[str, Any],
         bundle_path: Path | str,
+        *,
+        submission_owner: str = "",
+        submission_payload: str = "",
     ) -> OutboxItem:
         if manifest.get("recording_scope") == "local" and manifest.get("archive_protocol") != "reliability_v1_csv":
             raise ValueError("仅本地记录没有平台测试上下文，不能加入上传或审批队列。")
@@ -277,19 +288,24 @@ class Outbox:
         with self._lock, self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             existing = connection.execute("SELECT * FROM execution_outbox WHERE execution_uuid=?", (execution_uuid,)).fetchone()
+            if existing and existing["submission_owner"] and submission_owner and existing["submission_owner"] != submission_owner:
+                raise ValueError("此执行记录属于其他提交账号")
             if existing and (existing["state"] in {"approved", "uploaded", "pending_review", "archived", "awaiting_classification"} or existing["remote_state"] == "PENDING"):
                 return self._item(existing)
             connection.execute(
                 """
                 INSERT INTO execution_outbox (
                     execution_uuid, test_id, bundle_path, manifest_json,
-                    state, next_attempt_at, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'local_completed', 0, ?, ?)
+                    state, next_attempt_at, created_at, updated_at, submission_owner, submission_payload
+                ) VALUES (?, ?, ?, ?, 'local_completed', 0, ?, ?, ?, ?)
                 ON CONFLICT(execution_uuid) DO UPDATE SET
                     test_id = excluded.test_id,
                     bundle_path = excluded.bundle_path,
                     manifest_json = excluded.manifest_json,
-                    submission_payload = CASE WHEN execution_outbox.state IN ('rejected','needs_verification') THEN '' ELSE execution_outbox.submission_payload END,
+                    submission_payload = CASE WHEN execution_outbox.state IN ('rejected','needs_verification')
+                        THEN excluded.submission_payload ELSE execution_outbox.submission_payload END,
+                    submission_owner = COALESCE(NULLIF(execution_outbox.submission_owner, ''),excluded.submission_owner),
+                    failure_kind = '', review_reason = '', attempts = 0,
                     state = CASE
                         WHEN execution_outbox.state IN ('approved', 'uploaded', 'pending_review')
                             THEN execution_outbox.state
@@ -299,7 +315,7 @@ class Outbox:
                     last_error = '',
                     updated_at = excluded.updated_at
                 """,
-                (execution_uuid, test_id, str(path), payload, now, now),
+                (execution_uuid, test_id, str(path), payload, now, now, submission_owner, submission_payload),
             )
         item = self.get(execution_uuid)
         assert item is not None
@@ -411,7 +427,17 @@ class Outbox:
                 rows = connection.execute(
                     f"SELECT * FROM execution_outbox WHERE test_id IN ({placeholders}) ORDER BY updated_at ASC", batch
                 ).fetchall()
-                result.update((str(row["test_id"]), self._item(row)) for row in rows)
+                for row in rows:
+                    try:
+                        item = self._item(row)
+                        if not isinstance(item.manifest, dict):
+                            raise ValueError("invalid manifest")
+                    except (TypeError, ValueError, KeyError):
+                        item = self._item({**dict(row), "manifest_json": "{}", "state": "sync_failed",
+                            "last_error": "队列记录损坏，请联系维护人员", "failure_kind": "corrupt",
+                            "attempts": 0, "submission_revision": 0, "next_attempt_at": 0,
+                            "next_chunk_index": 0, "created_at": 0, "updated_at": 0})
+                    result[str(row["test_id"])] = item
         return result
 
     def due(self, *, now: float | None = None, limit: int = 10, owner: str | None = None) -> list[OutboxItem]:
@@ -422,6 +448,7 @@ class Outbox:
                 SELECT * FROM execution_outbox
                 WHERE state IN ('local_completed', 'sync_failed', 'validating',
                                 'pending_review', 'awaiting_classification')
+                  AND failure_kind NOT IN ('auth','permission','evidence','corrupt')
                   AND next_attempt_at <= ?
                   AND (? IS NULL OR submission_owner = ?)
                 ORDER BY updated_at ASC
@@ -429,7 +456,35 @@ class Outbox:
                 """,
                 (current, owner, owner, max(1, min(int(limit), 100))),
             ).fetchall()
-        return [self._item(row) for row in rows]
+        items = []
+        for row in rows:
+            try:
+                item = self._item(row)
+                if not isinstance(item.manifest, dict):
+                    raise ValueError("invalid manifest")
+                items.append(item)
+            except (TypeError, ValueError, KeyError):
+                with self._connect() as db:
+                    db.execute("""UPDATE execution_outbox SET state='sync_failed', failure_kind='corrupt',
+                        last_error='本机队列记录损坏，已隔离，请联系维护人员' WHERE execution_uuid=? AND updated_at=?""",
+                        (row["execution_uuid"], row["updated_at"]))
+        return items
+
+    def delivery_status(self, owner: str) -> dict[str, Any]:
+        """Counts only. Do not disclose other operators' identities."""
+        with self._connect() as db:
+            row = db.execute("""SELECT count(*) AS pending, min(created_at) AS oldest,
+                sum(CASE WHEN submission_owner != ? OR submission_owner='' THEN 1 ELSE 0 END) AS other_owner,
+                sum(CASE WHEN failure_kind!='' OR state IN ('processing_failed','sync_failed') THEN 1 ELSE 0 END) AS failed
+                FROM execution_outbox WHERE state NOT IN ('approved','uploaded','archived')""", (owner,)).fetchone()
+        return {"pending": row["pending"], "other_owner": int(row["other_owner"] or 0),
+                "failed": int(row["failed"] or 0), "oldest": row["oldest"]}
+
+    def resume_authenticated(self, owner: str) -> None:
+        if owner:
+            with self._connect() as db:
+                db.execute("""UPDATE execution_outbox SET failure_kind='', next_attempt_at=0
+                    WHERE submission_owner=? AND failure_kind IN ('auth','permission')""", (owner,))
 
     def update(self, execution_uuid: str, **changes: Any) -> OutboxItem:
         allowed = {
@@ -445,7 +500,7 @@ class Outbox:
             "execution_code",
             "submission_owner",
             "submission_revision",
-            "submission_payload",
+            "submission_payload", "failure_kind",
         }
         unknown = set(changes) - allowed
         if unknown:
@@ -457,6 +512,8 @@ class Outbox:
             if item is None:
                 raise KeyError(execution_uuid)
             return item
+        if changes.get("last_error") == "":
+            changes.setdefault("failure_kind", "")
         changes["updated_at"] = time.time()
         assignments = ", ".join(f"{name} = ?" for name in changes)
         values = [changes[name] for name in changes]
@@ -491,27 +548,31 @@ class Outbox:
             execution_uuid,
             state="sync_failed",
             attempts=attempts,
-            next_attempt_at=time.time() + delay * jitter,
+            next_attempt_at=time.time() + min(max_delay_s, delay * jitter),
             last_error=str(error)[:4096],
         )
 
     def retry(self, execution_uuid: str) -> OutboxItem:
-        item = self.get(execution_uuid)
-        if item is None:
-            raise KeyError(execution_uuid)
-        if item.state in {"approved", "uploaded"}:
-            return item
-        if item.state == "awaiting_classification":
-            return self.update(execution_uuid, next_attempt_at=0, last_error="")
-        if item.state in {"rejected", "needs_verification"} and item.manifest.get("archive_protocol") == "reliability_v1_csv":
-            raise ValueError("驳回后请重新核实并提交")
-        return self.update(
-            execution_uuid,
-            state="local_completed",
-            submission_payload="" if item.state == "rejected" else item.submission_payload,
-            next_attempt_at=0,
-            last_error="",
-        )
+        # A worker receipt arriving while the user clicks must take precedence.
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row = db.execute("SELECT * FROM execution_outbox WHERE execution_uuid=?", (execution_uuid,)).fetchone()
+            if row is None:
+                raise KeyError(execution_uuid)
+            item = self._item(row)
+            if item.state in {"approved", "uploaded", "archived", "uploading", "validating"}:
+                return item
+            if item.failure_kind in {"evidence", "corrupt"}:
+                raise ValueError("证据或队列异常，需先核对原始封存记录")
+            if item.failure_kind in {"auth", "permission"}:
+                raise ValueError("需原提交人核对权限并重新登录")
+            if item.state in {"rejected", "needs_verification"} and item.manifest.get("archive_protocol") == "reliability_v1_csv":
+                raise ValueError("驳回后请重新核实并提交")
+            state = item.state if item.state in {"awaiting_classification", "pending_review"} else "local_completed"
+            db.execute("""UPDATE execution_outbox SET state=?, submission_payload=?, next_attempt_at=0,
+                last_error='', failure_kind='', updated_at=? WHERE execution_uuid=?""",
+                (state, "" if item.state == "rejected" else item.submission_payload, time.time(), execution_uuid))
+            return self._item(db.execute("SELECT * FROM execution_outbox WHERE execution_uuid=?", (execution_uuid,)).fetchone())
 
 
 __all__ = [

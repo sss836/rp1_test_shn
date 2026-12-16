@@ -63,6 +63,28 @@ def _queue(root, source, context):
     return key
 
 
+def report_progress(root):
+    """One bounded read on explicit history refresh only, never in the control loop."""
+    root = Path(root)
+    progress = {}
+    for filename, sql in (
+        ("report-jobs.sqlite3", """SELECT state,count(*) FROM jobs
+          WHERE state IN ('pending','running','cancelling','publishing','failed') GROUP BY state"""),
+        ("record-capacity.sqlite3", "SELECT 'reserved',coalesce(sum(bytes),0) FROM reservations WHERE active=1"),
+    ):
+        path = root / filename
+        if not path.is_file():
+            continue
+        try:
+            from contextlib import closing
+            with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.08)) as db:
+                progress.update(dict(db.execute(sql)))
+        except sqlite3.Error:
+            progress["unavailable"] = True
+            logger.warning("local report counters unavailable for %s", filename, exc_info=True)
+    return progress
+
+
 def report_job_status(root, key):
     root = Path(root)
     if not (root / "report-jobs.sqlite3").is_file():
@@ -267,9 +289,10 @@ def _render(root, key):
         with manager.evidence_lock():
             if (manager.executions_root / key / "manifest.json").exists():
                 # Recover the acknowledgement of a previously sealed report.
+                manager.recover_publication(key)
                 manager.validate(key)
                 manager.refresh_history_index(key)
-                manager.write_ledger(manager.iter_history())
+                manager.write_ledger(None)
             else:
                 manager._finalize(source, context, publication=publish)
         CapacityReservations(root / "record-capacity.sqlite3").complete(context.get("execution_uuid", ""))

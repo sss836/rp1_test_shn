@@ -107,8 +107,10 @@ class HmiPresencePublisher:
         self.on_execution = on_execution
         self.interval = interval
         self.connection_id = ""
+        self.pending_bench = ""
         self.sequence = 0
         self.last_error = ""
+        self.error_status = None
         self.last_success_at = 0.0
         self._sampled_at = 0.0
         self._snapshot: dict[str, Any] = {"runs": [], "plc": {}}
@@ -116,6 +118,8 @@ class HmiPresencePublisher:
         self._thread: threading.Thread | None = None
 
     def current_bench(self) -> str:
+        if self.pending_bench:
+            return self.pending_bench
         path = self.data_root / "bench-code"
         try:
             saved = path.read_text(encoding="utf-8").strip()
@@ -128,6 +132,18 @@ class HmiPresencePublisher:
         self.sequence = 0
         self._stop.clear()
         self.send_once()
+        if self.pending_bench:
+            path = self.data_root / "bench-code"
+            tmp = path.with_name(".bench-" + uuid4().hex)
+            try:
+                with tmp.open("x", encoding="utf-8") as stream:
+                    stream.write(self.pending_bench + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                os.replace(tmp, path)
+                self.pending_bench = ""
+            finally:
+                tmp.unlink(missing_ok=True)
         self._thread = threading.Thread(target=self._run, name="rp1-platform-presence", daemon=True)
         self._thread.start()
 
@@ -140,6 +156,12 @@ class HmiPresencePublisher:
             self._snapshot = snapshot
             self._sampled_at = time.monotonic()
         age = min(86400.0, time.monotonic() - self._sampled_at) if self._sampled_at else 86400.0
+        if self.pending_bench and any(
+            row.get("state") in {"running", "paused"} and row.get("bench_id")
+            and str(row["bench_id"]).upper() != self.pending_bench
+            for row in self._snapshot.get("runs", [])
+        ):
+            raise ValueError("其他运行窗口使用不同台架，请核对已冻结工位")
         self.sequence += 1
         ack = self.client.heartbeat_presence(self.connection_id, {
             "installation_id": self.installation_id, "station_name": self.station_name,
@@ -154,13 +176,15 @@ class HmiPresencePublisher:
                     self.on_execution(key, code)
         self.last_success_at = time.monotonic()
         self.last_error = ""
+        self.error_status = None
 
     def _run(self) -> None:
         while not self._stop.wait(self.interval):
             try:
                 self.send_once()
             except Exception as exc:
-                self.last_error = str(exc)[:300]
+                self.error_status = getattr(exc, "status", None)
+                self.last_error = "工位会话需重新核对" if self.error_status in {401, 403, 409} else "工位心跳暂时不可达"
                 if getattr(exc, "status", None) in {401, 403, 409}:
                     self._stop.set()
 
@@ -178,5 +202,5 @@ class HmiPresencePublisher:
     def status(self) -> dict[str, Any]:
         return {
             "online": bool(self.connection_id and not self._stop.is_set() and self.last_success_at and time.monotonic() - self.last_success_at < 45),
-            "last_error": self.last_error,
+            "last_error": self.last_error, "http_status": self.error_status,
         }

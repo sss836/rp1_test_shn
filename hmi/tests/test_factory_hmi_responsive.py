@@ -142,8 +142,18 @@ class FactoryHmiResponsiveTests(unittest.TestCase):
 
     def test_summary_failure_cannot_open_empty_review(self) -> None:
         self.window.test_id.setProperty("record_id", "synthetic")
-        with mock.patch.object(self.window, "_run_rest") as run:
+        self.window._execution_history_received({"items": [
+            {"test_id": "synthetic", "sync_state": "local_completed"},
+        ]})
+        with mock.patch.object(self.window, "_run_rest") as run, mock.patch(
+            "factory_hmi.desktop.app.QMessageBox.warning"
+        ) as warning:
             self.window._submit_execution()
+            warning.assert_called_once()
+            run.assert_not_called()
+            self.window.execution_history_table.selectRow(0)
+            self.window._submit_execution()
+            run.assert_called_once()
             self.assertNotIn("on_failure", run.call_args.kwargs)
 
     def test_motor_fault_reset_failure_never_shows_success_or_waiting(self) -> None:
@@ -274,6 +284,12 @@ class FactoryHmiResponsiveTests(unittest.TestCase):
             "test_id": "finished-record", "recording": {"finished": True, "filename": "finished.csv"}}}
         self.window._last_snapshot = snapshot
         self.window._render_aging_status(snapshot)
+        self.assertFalse(self.window.submit_review_button.isEnabled())
+        self.assertFalse(self.window.export_bundle_button.isEnabled())
+        self.window._execution_history_received({"items": [
+            {"test_id": "finished-record", "sync_state": "local_completed"},
+        ]})
+        self.window.execution_history_table.selectRow(0)
         self.assertTrue(self.window.submit_review_button.isEnabled())
         self.assertTrue(self.window.export_bundle_button.isEnabled())
         with mock.patch("factory_hmi.desktop.app.QFileDialog.getSaveFileName", return_value=("/tmp/mock-record.csv", "CSV")), mock.patch.object(self.window.client, "download_current_record", return_value="/tmp/mock-record.csv"), mock.patch.object(self.window, "_run_rest") as run:
@@ -334,15 +350,29 @@ class FactoryHmiResponsiveTests(unittest.TestCase):
         self.assertEqual(self.window.execution_history_table.item(0, 0).text(), official)
         self.assertEqual(self.window.execution_history_table.item(0, 3).text(), "平台已接收")
         self.assertEqual(self.window.test_id.text(), official)
+        self.window._platform_operator = "qa-operator"
         self.window.execution_history_table.selectRow(0)
         self.assertEqual(self.window._selected_test_id(), local)
-        with mock.patch.object(self.window, "_run_rest") as run, mock.patch.object(self.window.client, "retry_execution") as retry:
-            self.window._retry_execution()
-            run.call_args.args[1]()
-            retry.assert_called_once_with(local)
+        self.assertFalse(self.window.retry_upload_button.isEnabled())
         self.window.execution_history_table.clearSelection()
         self.window.execution_history_table.setCurrentCell(-1, -1)
-        self.assertEqual(self.window._selected_test_id(), local)
+        self.assertEqual(self.window._selected_test_id(), "")
+        self.assertFalse(self.window.export_bundle_button.isEnabled())
+
+    def test_retry_recoverable_failure_uses_selected_local_id(self) -> None:
+        self.window._platform_operator = "qa-operator"
+        self.window._execution_history_received({"items": [{
+            "test_id": "local-id", "execution_code": "display-code",
+            "sync_state": "sync_failed", "failure_kind": "network",
+        }]})
+        self.window.execution_history_table.selectRow(0)
+        self.assertTrue(self.window.retry_upload_button.isEnabled())
+        with mock.patch.object(self.window, "_run_rest") as run, mock.patch.object(
+            self.window.client, "retry_execution"
+        ) as retry:
+            self.window.retry_upload_button.click()
+            run.call_args.args[1]()
+            retry.assert_called_once_with("local-id")
 
     def test_offline_ignores_stale_platform_profile_and_starts_locally(self) -> None:
         self.window._platform_operator = ""
@@ -372,10 +402,17 @@ class FactoryHmiResponsiveTests(unittest.TestCase):
         self.assertIs(self.window.platform_password.parent(), header)
         self.assertIs(self.window.platform_station_id.parent(), header)
         self.window.show()
-        self.assertLess(
-            self.window.platform_login_button.mapTo(self.window, self.window.platform_login_button.rect().topLeft()).y(),
-            self.window.header_module_label.mapTo(self.window, self.window.header_module_label.rect().topLeft()).y(),
-        )
+        self.assertFalse(self.window.platform_password.isVisible())
+        self.assertTrue(self.window.platform_station_id.isVisible())
+        self.window.account_button.click()
+        self.app.processEvents()
+        self.assertTrue(self.window.platform_login_button.isVisible())
+        self.assertTrue(self.window.platform_password.isVisible())
+        self.assertLessEqual(header.geometry().bottom(), self.window.emergency_warning.parent().y())
+        self.window.platform_password.setText("discard on close")
+        self.window.account_button.click()
+        self.assertFalse(self.window.platform_password.isVisible())
+        self.assertFalse(self.window.platform_password.text())
 
     def test_presence_label_and_logout_follow_actual_gateway_state(self) -> None:
         self.window._render_platform_presence({"operator": "qa-operator", "presence": {"online": True}})
@@ -426,10 +463,41 @@ class FactoryHmiResponsiveTests(unittest.TestCase):
             with self.subTest(size=(width, height)):
                 self.assertLessEqual(minimum.width(), width)
                 self.assertLessEqual(minimum.height(), height)
-        self.assertEqual(self.window._nav_buttons[0].parent().width(), 216)
+        self.assertTrue(175 <= self.window.navigation.width() <= 200)
         self.assertEqual(self.window.centralWidget().layout().contentsMargins().top(), 0)
         self.assertEqual(self.window.tabs.minimumWidth(), 0)
         self.assertEqual(self.window.tabs.minimumHeight(), 0)
+
+    def test_small_screen_keeps_account_safety_and_navigation_accessible(self):
+        with mock.patch.object(self.window, "_run_rest"):
+            self.window.show()
+            self.window.account_button.click()
+            self.window._set_status_stream_badge("● 实时连接断开（轮询降级）", "statusWarning")
+            self.window.header_robot_label.setText("当前样机：" + "RP1.4-SAMPLE-" * 5)
+            self.window._render_fault({"fault": "模拟故障"})
+            for size in [(1280, 720), (1366, 768), (1600, 900)]:
+                self.window.resize(*size)
+                self.app.processEvents()
+                for widget in (
+                    self.window.emergency_warning, self.window.global_fault,
+                    self.window.platform_login_button, self.window.platform_station_id,
+                    self.window.account_button, self.window.software_update_button,
+                    self.window.motor_firmware_button, self.window.connection_badge,
+                    self.window.new_window_button, *self.window._nav_group.buttons(),
+                ):
+                    with self.subTest(size=size, widget=widget.objectName()):
+                        self.assertTrue(widget.isVisible())
+                        self.assertTrue(widget.visibleRegion().contains(widget.rect().center()))
+                        self.assertTrue(self.window.rect().contains(widget.mapTo(self.window, widget.rect().bottomRight())))
+            self.window.navigation.toggle.click()
+            self.app.processEvents()
+            self.assertLess(self.window.navigation.width(), 80)
+            self.window._nav_buttons[1].click()
+            self.assertEqual(self.window.tabs.currentIndex(), 1)
+            self.assertEqual(self.window._nav_buttons[1].accessibleName(), "老化测试")
+            self.window.navigation.toggle.click()
+            self.assertEqual(self.window._nav_buttons[1].text(), "老化测试")
+            self.assertTrue(self.window._nav_buttons[1].isChecked())
 
     def test_all_critical_controls_remain_in_their_page_hierarchy(self) -> None:
         controls = (

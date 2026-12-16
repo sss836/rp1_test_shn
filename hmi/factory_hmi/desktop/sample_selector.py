@@ -4,6 +4,10 @@ from PySide6.QtWidgets import QComboBox
 from factory_hmi.desktop.case_filter import LIMB_PARTS
 
 
+def factory_sample_busy(samples, sample):
+    return any(row.get("code") == sample.strip() and row.get("running") for row in samples)
+
+
 def sample_choices(samples: list[dict], limb: str) -> list[dict]:
     parts = {'WAISTHIP'} if limb == 'waist_hip' else set(LIMB_PARTS.get(limb, (set(), set()))[1])
     return [item for item in samples if item.get('target_part_code') in parts]
@@ -86,12 +90,15 @@ class SampleSelector(QComboBox):
         if signature == self._choices_signature:
             return
         self._choices_signature = signature
+        self._busy_codes = {str(row.get("code") or "") for row in choices if row.get("running")}
         previous = self.text()
         previous_online = self.online
         self.blockSignals(True)
         self.online = online
         self.factory_mode = factory_mode
         self.setToolTip('工厂模式：可填写未登记 SN，保留大小写及前导零；测试先保存在本机。' if factory_mode else '平台在线：仅可选择当前部位已建档且未运行的样机，每5秒刷新。' if online else '离线模式：可自由填写样机编号，测试先保存在本机。')
+        if online and not choices:
+            self.setToolTip(self.toolTip() + " 平台未返回可用样机，请核对部位、登记和权限。")
         self.setEditable(not online or factory_mode)
         if self.lineEdit() is not None:
             self.lineEdit().setMaxLength(200)
@@ -111,10 +118,14 @@ class SampleSelector(QComboBox):
             ])
             self.setCurrentIndex(-1)
             self.setEditText(previous)
-            self.setPlaceholderText('工厂 SN（保留大小写及前导零）' if factory_mode else '离线可自由填写样机编号')
+            self.setPlaceholderText('总成 SN（标零或测试时填写）')
         self.blockSignals(False)
         if self.text() != previous or previous_online != online:
             self.textChanged.emit(self.text())
 
     def selection_allowed(self) -> bool:
-        return bool(self.text().strip()) if self.factory_mode else not self.online or (bool(self.text()) and bool(self._choice_model.flags(self._choice_model.index(self.currentIndex(), 0)) & Qt.ItemFlag.ItemIsEnabled))
+        if self.factory_mode:
+            code = self.text().strip()
+            return bool(code) and (not self.online or code not in self._busy_codes)
+        return not self.online or (bool(self.text()) and bool(self._choice_model.flags(
+            self._choice_model.index(self.currentIndex(), 0)) & Qt.ItemFlag.ItemIsEnabled))

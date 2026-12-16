@@ -119,16 +119,18 @@ def sources(path):
  return result
 
 def copy_logical_csv(path,target):
+ parts=sources(path)
  fields=None
  with Path(target).open("x",encoding="utf-8",newline="") as out:
   writer=None
-  for part in sources(path):
+  for part in parts:
    with part.open(encoding="utf-8-sig",newline="") as handle:
     reader=csv.DictReader(handle)
     if fields is None:fields=reader.fieldnames;writer=csv.DictWriter(out,fieldnames=fields);writer.writeheader()
     if reader.fieldnames!=fields:raise ValueError("segment channel schema changed")
     for row in reader:writer.writerow(row)
   out.flush();os.fsync(out.fileno())
+ return parts
 
 def recover_checkpoint(output):
  """Copy only the fsynced prefix; preserve every original including uncertain tail."""

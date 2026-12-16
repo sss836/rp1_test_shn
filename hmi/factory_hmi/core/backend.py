@@ -17,6 +17,13 @@ from typing import Any, Callable, Iterable
 import numpy as np
 
 from factory_hmi.models import MotorSample, MotorZeroResult
+from scripts.rp1_limb_common import (
+    RP_SLOTS,
+    ChainMotorEntry,
+    check_lro_chain_handles,
+    validate_rp_buses,
+    validate_rp_command,
+)
 from .control_watchdog import CommandWatchdog
 from .motor_versions import MotorVersions, decode_version, firmware_generation
 from .lro_local_evidence import LocalLegacyEvidence
@@ -89,6 +96,8 @@ class MotorBackend(ABC):
             raise ValueError("motor backend requires at least one motor entry")
         self._lock = threading.RLock()
         self._connected = False
+        self._chain_probe_owner = None
+        self.rp_journal = None
         self._enabled = False
         self._claimed_resources: tuple[str, ...] = ()
         self._command_inhibit = threading.Event()
@@ -192,6 +201,30 @@ class MotorBackend(ABC):
             self.close_transport()
             raise
 
+    def open_chain_probe(self, owner) -> None:
+        """Claim a query-only connection. Closing drops handles without sending setup commands."""
+        with self._lock:
+            if (owner is None or self._chain_probe_owner is not None or self._enabled
+                    or getattr(self, "_maintenance_active", False) or getattr(self, "_maintenance_quarantined", False)):
+                raise BackendInUseError("只读扫描要求未使能、未被占用的电机链")
+            if self._connected:
+                if (getattr(self, "_host_enable_attempt_epoch", None) is not None
+                        or getattr(self, "_disable_status_data", {}).get("motors")):
+                    raise BackendInUseError("请先正常停止并断开控制连接，再使用只读扫描")
+                if self._versions is not None:
+                    # Only a never-enabled connection may be adopted. Stop its
+                    # background reader before sharing the SDK's pending query.
+                    self._versions.close()
+                    self._versions = None
+            self._chain_probe_owner = owner
+            self._command_inhibit.set()
+            try:
+                if not self._connected:
+                    self.open_transport()
+            except BaseException:
+                self._chain_probe_owner = None
+                raise
+
     def open_transport(self) -> None:
         with self._lock:
             if getattr(self, "_maintenance_active", False) or getattr(self, "_maintenance_quarantined", False):
@@ -231,6 +264,7 @@ class MotorBackend(ABC):
             self._require_connected()
             if self._enabled:
                 raise BackendInUseError("motors are already enabled")
+            self.check_rp_zero_pending()
             self._prepare_enable()
             try:
                 handshake = self._enable_motors_impl()
@@ -305,6 +339,7 @@ class MotorBackend(ABC):
                 return
             self._prepare_transport_release()
             self._close_transport_impl()
+            self._chain_probe_owner = None
             self._connected = False
             self._maintenance_quarantined = False
             self._release_resources()
@@ -322,6 +357,8 @@ class MotorBackend(ABC):
 
     def _begin_maintenance_transport(self, owner):
         with self._lock:
+            if self._chain_probe_owner is not None:
+                raise BackendInUseError("请先断开只读电机链扫描")
             if self._enabled or getattr(self, "_maintenance_active", False) or getattr(self, "_maintenance_quarantined", False):
                 raise MotorSafetyError("maintenance requires disabled motors and an idle backend")
             if self._connected:
@@ -366,6 +403,8 @@ class MotorBackend(ABC):
         self._claimed_resources = ()
 
     def _require_connected(self) -> None:
+        if self._chain_probe_owner is not None:
+            raise MotorSafetyError("只读扫描期间不可使用常规电机接口，请先断开")
         if not self._connected:
             raise BackendNotConnectedError("motor backend is not connected")
 
@@ -517,6 +556,10 @@ class MotorBackend(ABC):
             self._require_connected()
             self._refresh_feedback_impl()
 
+    def check_rp_zero_pending(self):
+        if self.rp_journal is not None:
+            self.rp_journal.check_enable(self.entries)
+
     def zero_motor(self, index: int, *, force_on_error: bool = False) -> bool:
         with self._lock:
             # Set-zero is a maintenance command and the LRO protocol requires
@@ -621,7 +664,7 @@ def _optional_float(motor: Any, method: str) -> float:
 class MotorsPyBackend(MotorBackend):
     """Linux backend using the repository-bundled ``motors_py`` SDK."""
 
-    _READ_ONLY_REFRESH_TYPES = frozenset({"DM", "LRO", "XYN"})
+    _READ_ONLY_REFRESH_TYPES = frozenset({"DM", "LRO", "XYN", "RP"})
     _FEEDBACK_QUERY_TIMEOUT_S = 0.03
     _DISABLE_CONFIRM_TIMEOUT_S = .45
     _DISABLE_RETRY_INTERVAL_S = .06
@@ -630,6 +673,19 @@ class MotorsPyBackend(MotorBackend):
     def __init__(self, entries: Iterable[MotorEntry], *, station_config=None,
                  local_evidence: LocalLegacyEvidence | None = None) -> None:
         super().__init__(entries)
+        validate_rp_buses(self.entries)
+        self._is_chain = any(isinstance(e, ChainMotorEntry) for e in self.entries)
+        if (self._is_chain or getattr(station_config, "limb", None) == "motor_chain") and (
+            not all(isinstance(e, ChainMotorEntry) for e in self.entries)
+            or len({(e.motor_type, e.scan_only) for e in self.entries}) != 1
+            or self.entries[0].motor_type not in {"LRO", "RP"}
+            or station_config is not None and (
+                station_config.limb != "motor_chain" or tuple(station_config.entries) != self.entries
+            )
+        ):
+            raise MotorSafetyError("电机链驱动条目与工位配置不符")
+        self._addressed_lro = self._is_chain and self.entries[0].motor_type == "LRO"
+        self._rp_indices = tuple(i for i, e in enumerate(self.entries) if e.motor_type == "RP")
         self._local_evidence = None
         if station_config is not None and local_evidence is not None:
             from .motion_completion import configuration_sha256
@@ -687,7 +743,7 @@ class MotorsPyBackend(MotorBackend):
         # Closing a software-disabled station must not hand still-enabled
         # native drives to maintenance or lose their handles. A previous
         # confirmed stop can be reused after power-off.
-        if not maintenance and self._can_release_read_only_transport():
+        if not maintenance and (self._chain_probe_owner is not None or self._can_release_read_only_transport()):
             self._disable_status_data = {"state": "unknown", "motors": [], "scope": "all",
                 "read_only_release": True, "reused_confirmation": False,
                 "enable_open_epoch": self._enable_open_epoch,
@@ -732,6 +788,9 @@ class MotorsPyBackend(MotorBackend):
             if not self._connected:
                 self._release_resources()
                 return
+            if self._chain_probe_owner is not None:
+                self.close_transport()
+                return
             disable_error = None
             try:
                 self._disable_impl(None)
@@ -774,9 +833,12 @@ class MotorsPyBackend(MotorBackend):
         return self._motors
 
     def _exclusive_resources(self) -> tuple[str, ...]:
+        # Both RP interface names resolve to MotorsCANFD::get(interface).
+        # Claim both aliases so another backend cannot bind the same broadcast bus.
         return tuple(
-            f"{entry.backend}:{entry.interface_type}:{entry.interface}"
+            f"{entry.backend}:{kind}:{entry.interface}"
             for entry in self.entries
+            for kind in (("canfd", "ethercanfd") if entry.motor_type == "RP" else (entry.interface_type,))
         )
 
     def _open_transport_impl(self) -> None:
@@ -799,7 +861,20 @@ class MotorsPyBackend(MotorBackend):
         if (driver_type is not None and any(e.motor_type.upper() == "LRO" for e in self.entries)
                 and not hasattr(driver_type, "get_lro_feedback_observation")):
             raise MotorBackendError("当前 LRO SDK 缺少接收时间和主机写入回执，请使用配套构建。")
+        if self._rp_indices and (
+                getattr(motors_py, "RP_BATCH_SLOTS", None) != RP_SLOTS
+                or not hasattr(driver_type, "get_rp_feedback_observation")):
+            raise MotorBackendError("当前 SDK 缺少 RP 七轴批量指令或完整反馈，请使用配套构建。")
         self._motors_py = motors_py
+        if self._chain_probe_owner is not None:
+            # Probe ownership is independent of motion discovery. No mode
+            # selection, deinit on failure, enable, MIT or version worker.
+            self._versions = None
+            self._motors = [None] * len(self.entries)
+            self._ensure_probe_handles()
+            return
+        if self._is_chain and self.entries[0].scan_only:
+            raise MotorSafetyError("只读扫描只能通过专用探测入口打开")
         created: list[Any] = []
         try:
             for entry in self.entries:
@@ -842,6 +917,17 @@ class MotorsPyBackend(MotorBackend):
         self._versions = MotorVersions(self.entries, self._motors, on_observation=self._observe_motor_protocol,
                                        numeric_nodes=self._local_evidence.nodes if self._local_evidence else frozenset())
         self._versions.start()
+
+    def _ensure_probe_handles(self):
+        """Called while holding _lock. A failed receiver can recover on a later scan."""
+        if self._chain_probe_owner is None:
+            raise MotorSafetyError("电机链未进入只读扫描")
+        for index, entry in enumerate(self.entries):
+            if self._motors[index] is None:
+                try:
+                    self._motors[index] = create_motor_driver(entry, self._motors_py)
+                except Exception:
+                    self._motors[index] = None
 
     def motor_versions(self) -> list[dict]:
         rows = super().motor_versions()
@@ -1067,8 +1153,46 @@ class MotorsPyBackend(MotorBackend):
                     )
             self._check_protocol_conflicts()
 
+    def _require_new_rp_feedback(self, phase: str, generation: int) -> None:
+        """Require a fresh type-6 observation per node, never infer an enable bit."""
+        if not self._rp_indices:
+            return
+        deadline = time.monotonic() + .1
+        baseline = {}
+        for i in self._rp_indices:
+            self._check_enable_generation(generation)
+            count = self._feedback_count(self.entries[i], self._motors[i])
+            if count is None or count < 0:
+                raise MotorSafetyError(f"{phase} RP 缺少有效收帧计数")
+            baseline[i] = (count, time.monotonic())
+            self._motors[i].refresh_motor_status()
+        while True:
+            self._check_enable_generation(generation)
+            pending = []
+            # Re-read even earlier responders. A fresh fault can arrive while
+            # waiting for the slowest axis, or an early observation can expire.
+            for i, (count, requested_at) in baseline.items():
+                sample = self._read_rp_sample(i)
+                if (sample.feedback_sequence is None or sample.feedback_sequence <= count
+                        or sample.timestamp_s < requested_at or sample.feedback_issue(.1)):
+                    pending.append(i)
+                elif sample.error_id:
+                    raise MotorSafetyError(f"{phase} {sample.bus}#{sample.motor_id} RP 故障码 {sample.error_id}")
+            self._check_enable_generation(generation)
+            if time.monotonic() >= deadline:
+                missing = ", ".join(f"{self.entries[i].interface}#{self.entries[i].motor_id}"
+                                    for i in pending or self._rp_indices)
+                raise MotorSafetyError(f"{phase} RP 缺少本次有效反馈：{missing}")
+            if not pending:
+                return
+            time.sleep(.001)
+
     def _prepare_enable(self):
+        generation = self.control_generation
+        if self._addressed_lro:
+            check_lro_chain_handles(self._motors, self.entries)
         self.prepare_motor_protocols()
+        self._require_new_rp_feedback("使能前", generation)
         versions = self._versions
         if versions is None or not any(e.motor_type.upper() == "LRO" for e in self.entries):
             return
@@ -1118,6 +1242,14 @@ class MotorsPyBackend(MotorBackend):
                 previous_count = self._feedback_count(entry, motor)
                 init_started = time.monotonic()
                 error_id = int(motor.init_motor())
+                if entry.motor_type == "RP" and error_id == 255:
+                    # init_motor has an 8-bit ABI. Recover the 16-bit fault only
+                    # from an actual response received during this init call.
+                    sample = self._read_rp_sample(index)
+                    if (previous_count is not None and sample.feedback_sequence is not None
+                            and sample.feedback_sequence > previous_count and sample.timestamp_s >= init_started
+                            and not sample.feedback_issue(.1) and sample.error_id > 255):
+                        error_id = sample.error_id
                 errors.append(error_id)
                 if error_id != 0:
                     if entry.motor_type.upper() == "LRO" and hasattr(motor, "get_lro_feedback_observation"):
@@ -1133,6 +1265,7 @@ class MotorsPyBackend(MotorBackend):
                     )
                 motor.set_motor_control_mode(self._motors_py.MotorControlMode.MIT)
             handshake = self._confirm_enabled_v103(baseline, generation)
+            self._require_new_rp_feedback("使能后", generation)
         except Exception:
             for motor in reversed(initialized):
                 try:
@@ -1190,6 +1323,15 @@ class MotorsPyBackend(MotorBackend):
 
     def _mark_dispatch_group(self, group):
         self._dispatch_group = group
+        if self._addressed_lro:
+            # A watchdog or explicit stop can latch during a native write.
+            self._require_enabled()
+
+    def _before_chain_damping(self, group):
+        self._dispatch_group = group
+        if (self._damping_cancelled.is_set() or self._damping_owner_generation != self.control_generation
+                or self._damping_limit_stop is not None and self._damping_limit_stop.is_set()):
+            raise MotorSafetyError("电机链阻尼已取消")
 
     def _require_disabled_v103(self) -> None:
         if "v1.03" not in self._selected_protocols:
@@ -1204,6 +1346,12 @@ class MotorsPyBackend(MotorBackend):
                 raise MotorSafetyError(f"{sample.bus}#{sample.motor_id} 未收到新鲜的驱动失能反馈")
 
     def _close_transport_impl(self) -> None:
+        if self._chain_probe_owner is not None:
+            # LRO/RP destructors detach callbacks only. deinit_motor() would
+            # transmit a disable request, which a read-only session must not do.
+            self._motors = []
+            self._disable_status_data["released_at_monotonic_s"] = time.monotonic()
+            return
         first_error: Exception | None = None
         self._enable_evidence = None
         if self._versions is not None:
@@ -1245,7 +1393,8 @@ class MotorsPyBackend(MotorBackend):
         count = len(self.entries)
         damping_entries = [replace(e, kp=0.0, kd=kd) for e in self.entries]
         legacy_command_mit(self._motors, damping_entries, np.zeros(count),
-                           velocity=np.zeros(count), torque=np.zeros(count))
+                           velocity=np.zeros(count), torque=np.zeros(count),
+                           on_group=self._before_chain_damping if self._addressed_lro else None)
         self._last_command[:] = np.nan
         self._last_mit_command_at = time.monotonic()
 
@@ -1271,6 +1420,8 @@ class MotorsPyBackend(MotorBackend):
                 )
             ):
                 continue
+            if entry.motor_type == "RP":
+                self._last_feedback_counts[index] = feedback_count
             refresh()
             pending.add(index)
 
@@ -1328,10 +1479,46 @@ class MotorsPyBackend(MotorBackend):
                 raise MotorSafetyError("；".join(problems))
             return rows
 
+    def _query_rp_zero(self, index):
+        self._motors[index].refresh_motor_status()
+
+    def _submit_rp_zero(self, index):
+        # True only acknowledges transmission. Never call the generic flash API.
+        if not self.connected or self.motors_enabled or self.entries[index].motor_type != "RP":
+            raise MotorSafetyError("RP 标零的连接或失能条件已变化")
+        return self._motors[index].set_motor_zero()
+
+    def _read_rp_sample(self, index: int) -> MotorSample:
+        entry = self.entries[index]
+        observation = self._motors[index].get_rp_feedback_observation()
+        # Read a single packet under the native receive lock. A transmit or
+        # a command ACK must never refresh a previously received measurement.
+        if observation is None:
+            seq, stamp, error = None, 0., 0
+            pos = speed = current = temp = mos_temp = math.nan
+        else:
+            seq, stamp, pos, speed, current, temp, mos_temp, error = observation
+            if (not all(math.isfinite(x) for x in (stamp, pos, speed, current, temp, mos_temp))
+                    or type(seq) is not int or seq <= 0 or type(error) is not int or not 0 <= error <= 65535):
+                raise MotorSafetyError(f"{entry.interface}#{entry.motor_id} RP 反馈格式无效")
+        age = time.monotonic() - stamp
+        return MotorSample(
+            pos_rad=pos, cmd_pos_rad=float(self._last_command[index]), spd_rad_s=speed,
+            torque_nm=math.nan, torque_source="rp_current_only",
+            motor_current_a=current, mos_temperature_c=mos_temp, temp_c=temp, error_id=error,
+            motor_id=entry.motor_id, index=index, joint_name=entry.joint_name,
+            bus=entry.interface, timestamp_s=stamp, feedback_sequence=seq,
+            feedback_age_s=age if stamp > 0 and age >= 0 else math.inf,
+            fault_code_available=observation is not None,
+        )
+
     def _read_samples_impl(self) -> list[MotorSample]:
         now = time.monotonic()
         result: list[MotorSample] = []
         for index, (entry, motor) in enumerate(zip(self.entries, self._motors)):
+            if entry.motor_type == "RP":
+                result.append(self._read_rp_sample(index))
+                continue
             is_lro = entry.motor_type.upper() == "LRO"
             observe = getattr(motor, "get_lro_feedback_observation", None) if is_lro else None
             count = None
@@ -1429,7 +1616,7 @@ class MotorsPyBackend(MotorBackend):
 
     @staticmethod
     def _feedback_count(entry: MotorEntry, motor: Any) -> int | None:
-        if entry.motor_type.upper() != "LRO":
+        if entry.motor_type.upper() not in {"LRO", "RP"}:
             return None
         getter = getattr(motor, "get_feedback_count", None)
         if getter is None:
@@ -1441,6 +1628,8 @@ class MotorsPyBackend(MotorBackend):
 
     def _zero_motor_impl(self, index: int, *, force_on_error: bool) -> bool:
         self._check_protocol_conflicts(index)
+        if self.entries[index].motor_type == "RP":
+            raise MotorSafetyError("RP 缺少可验证的失能及标零回执，未发送标零命令")
         if (self.entries[index].motor_type.upper() == "LRO" and self._versions is not None
                 and not self._select_verified_protocol(index)):
             raise MotorSafetyError("LRO 版本未识别，不能标零")
@@ -1660,6 +1849,12 @@ class MotorsPyBackend(MotorBackend):
                                     send_failed=any(row["request_error"] for row in failed))
         if index is None:
             self._end_enable_evidence()
+            if self._rp_indices:
+                # RP has a host write receipt, but no disable acknowledgment.
+                # Never suppress a later stop by caching an unknown result.
+                self._disable_confirmation_key = None
+                self._disable_confirmation_epoch = None
+                return
             self._disable_confirmation_key = (tuple(id(m) for m in self._motors), tuple(self._selected_protocols))
             self._disable_confirmation_epoch = self._enable_open_epoch
             self._disable_status_data["confirmation_generation"] = self.control_generation
@@ -1688,7 +1883,21 @@ class _FakeMotorHandle:
         return float(self.backend.speeds[self.index])
 
     def get_motor_current(self) -> float:
+        if self.backend.entries[self.index].motor_type == "RP":
+            return float(self.backend.motor_currents[self.index])
         return float(self.backend.torques[self.index])
+
+    def get_motor_mos_temperature(self) -> float:
+        return float(self.backend.mos_temperatures[self.index])
+
+    def get_rp_feedback_observation(self):
+        with self.backend._lock:
+            if self.backend.entries[self.index].motor_type != "RP" or not self.backend.connected:
+                return None
+            return (int(self.backend._rp_sequences[self.index]),
+                    float(self.backend.feedback_timestamps[self.index]),
+                    self.get_motor_pos(), self.get_motor_spd(), self.get_motor_current(),
+                    self.get_motor_temperature(), self.get_motor_mos_temperature(), self.get_error_id())
 
     def get_motor_temperature(self) -> float:
         return float(self.backend.temperatures[self.index])
@@ -1735,6 +1944,8 @@ class FakeMotorBackend(MotorBackend):
     ) -> None:
         actual_entries = _fake_entries(entries) if isinstance(entries, int) else tuple(entries)
         super().__init__(actual_entries)
+        validate_rp_buses(self.entries)
+        self._rp_indices = tuple(i for i, entry in enumerate(self.entries) if entry.motor_type == "RP")
         count = len(self.entries)
         initial = (
             np.zeros(count, dtype=np.float64)
@@ -1753,6 +1964,14 @@ class FakeMotorBackend(MotorBackend):
         self.temperatures = np.full(count, 25.0, dtype=np.float64)
         self.bus_voltages = np.full(count, 48.0, dtype=np.float64)
         self.bus_currents = np.zeros(count, dtype=np.float64)
+        self.motor_currents = np.full(count, np.nan)
+        self.mos_temperatures = np.full(count, np.nan)
+        self._rp_sequences = np.zeros(count, dtype=np.int64)
+        for i in self._rp_indices:
+            # Independent synthetic measurements, never torque converted to A.
+            self.bus_voltages[i] = self.bus_currents[i] = np.nan
+            self.motor_currents[i] = 0.
+            self.mos_temperatures[i] = 25.
         self.error_ids = np.zeros(count, dtype=np.int64)
         self.enabled = np.zeros(count, dtype=np.bool_)
         self.stale = np.zeros(count, dtype=np.bool_)
@@ -1772,13 +1991,30 @@ class FakeMotorBackend(MotorBackend):
         now = time.monotonic()
         self.enabled[:] = False
         self.feedback_timestamps[:] = now
+        self._rp_sequences[:] = 1
 
     def _enable_motors_impl(self) -> None:
+        for i in self._rp_indices:
+            if self.stale[i] or self.error_ids[i]:
+                raise MotorSafetyError(f"模拟 RP {self.entries[i].interface}#{self.entries[i].motor_id} 反馈过期或存在故障")
         self.enabled[:] = True
+
+    def _query_rp_zero(self, index):
+        self._refresh_feedback_impl()
+
+    def _read_rp_sample(self, index):
+        return self._read_samples_impl()[index]
+
+    def _submit_rp_zero(self, index):
+        self.zeroed_indices.append(index)
+        self.positions[index] = float(self.entries[index].zero_offset)
+        return True
 
     def _refresh_feedback_impl(self) -> None:
         now = time.monotonic()
         self.feedback_timestamps[~self.stale] = now
+        if self._rp_indices:
+            self._rp_sequences[~self.stale] += 1
 
     def _close_transport_impl(self) -> None:
         self.enabled[:] = False
@@ -1793,6 +2029,10 @@ class FakeMotorBackend(MotorBackend):
     ) -> None:
         if not np.all(self.enabled):
             raise MotorSafetyError("MIT command rejected while a fake motor is disabled")
+        for i in self._rp_indices:
+            entry = self.entries[i]
+            validate_rp_command(entry, target[i], 0., entry.kp * kp_scale, entry.kd * kd_scale,
+                                0. if torque is None else torque[i])
         now = time.monotonic()
         old = self.positions.copy()
         self.commanded[:] = target
@@ -1802,6 +2042,8 @@ class FakeMotorBackend(MotorBackend):
                     target[index] - self.positions[index]
                 ) * self.response_ratio
                 self.feedback_timestamps[index] = now
+                if self.entries[index].motor_type == "RP":
+                    self._rp_sequences[index] += 1
         self.speeds[:] = self.positions - old
         self.torques[:] = 0.0 if torque is None else torque
         self.command_history.append(
@@ -1822,6 +2064,8 @@ class FakeMotorBackend(MotorBackend):
         self.commanded[:] = np.nan
         self.torques[:] = -kd * self.speeds
         self.feedback_timestamps[~self.stale] = now
+        if self._rp_indices:
+            self._rp_sequences[~self.stale] += 1
         if len(self.command_history) >= 4096:
             del self.command_history[:len(self.command_history)-4095]
         self.command_history.append({"timestamp_s": now, "mode": "protective_damping",
@@ -1837,7 +2081,11 @@ class FakeMotorBackend(MotorBackend):
                 pos_rad=float(self.positions[index]),
                 cmd_pos_rad=float(self.commanded[index]),
                 spd_rad_s=float(self.speeds[index]),
-                torque_nm=float(self.torques[index]),
+                torque_nm=math.nan if entry.motor_type == "RP" else float(self.torques[index]),
+                torque_source="rp_current_only" if entry.motor_type == "RP" else "drive_reported",
+                motor_current_a=float(self.motor_currents[index]),
+                mos_temperature_c=float(self.mos_temperatures[index]),
+                feedback_sequence=int(self._rp_sequences[index]) if entry.motor_type == "RP" else None,
                 temp_c=float(self.temperatures[index]),
                 error_id=int(self.error_ids[index]),
                 bus_voltage_v=float(self.bus_voltages[index]),
@@ -1855,6 +2103,8 @@ class FakeMotorBackend(MotorBackend):
         ]
 
     def _zero_motor_impl(self, index: int, *, force_on_error: bool) -> bool:
+        if self.entries[index].motor_type == "RP":
+            raise MotorSafetyError("RP 缺少可验证的失能及标零回执，未发送标零命令")
         error_id = int(self.error_ids[index])
         if error_id != 0 and not force_on_error:
             raise MotorSafetyError(

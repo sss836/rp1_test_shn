@@ -22,7 +22,7 @@ class MotorFirmwareDialog(QDialog):
         self.resource_dialog = None
         self.account = self.identity()
         layout = QVBoxLayout(self)
-        intro = QLabel("扫描后自动读取实际版本。查询本机固件无需登录，从平台获取固件时请登录测试平台。", self)
+        intro = QLabel("扫描后自动读取实际版本。查询本机固件无需登录。平台固件下载需单独授权，能更新上位机不代表有固件权限。", self)
         intro.setWordWrap(True)
         layout.addWidget(intro)
         self.targets = QComboBox(self)
