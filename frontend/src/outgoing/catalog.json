@@ -40,7 +40,7 @@
       "case_code": "SYS-001",
       "source_id": "RP002",
       "test_name": "镜像出厂身份",
-      "criterion": "镜像身份字段与本批次允许基准一致；具体基准待补充并保留实际值、期望值和差异。",
+      "criterion": "按当次冻结的镜像标准核对出厂与运行版本、修订及板型，保留原始差异。",
       "category": "主控"
     },
     {
@@ -48,7 +48,7 @@
       "case_code": "SYS-001",
       "source_id": "RP003",
       "test_name": "网络接口清单",
-      "criterion": "本次主控标准要求的网口均存在，operstate为up且carrier为1；网口清单按本次绑定标准，基线默认enP4p65s0。",
+      "criterion": "按冻结清单核对网口、运行状态和物理链路。协商速率与实测吞吐量分别记录。",
       "category": "主控"
     },
     {
@@ -88,7 +88,7 @@
       "case_code": "SYS-001",
       "source_id": "RP012",
       "test_name": "USB 3.0 扩展坞",
-      "criterion": "适用配置中识别到USB3.0扩展坞且连接速率符合原TUI本次判据；具体速率门槛待补充。无该配置时保留不适用依据。",
+      "criterion": "适用配置需识别外部 USB 3.0 Hub，连接速率 ≥ 5000 Mb/s。高速外设不能替代扩展坞。",
       "category": "主控"
     },
     {

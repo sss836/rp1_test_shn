@@ -103,7 +103,10 @@ export function WorkOrders({ user }: { user: User }) {
             <th key={title} scope="col">{title}</th>)}</tr></thead>
           <tbody>{orders.data.items.map(order => <tr key={order.id}>
             <th scope="row">{order.order_no}</th><td>{order.model}</td><td>{order.planned_qty}</td>
-            <td>{order.planned_date ?? "—"}</td><td>{order.status === "OPEN" ? "进行中" : order.status === "CLOSED" ? "已关闭" : order.status}</td>
+            <td>{order.planned_date ?? "—"}</td>
+            <td><span className={order.status === "OPEN" ? "out-badge good" : "out-badge"}>
+              {order.status === "OPEN" ? "进行中" : order.status === "CLOSED" ? "已关闭" : order.status}
+            </span></td>
             <td>{order.note || "—"}</td>
           </tr>)}</tbody>
         </table></div>}

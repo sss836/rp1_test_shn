@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, render, screen, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import OutgoingTests from "./OutgoingTests";
@@ -26,6 +26,8 @@ beforeEach(() => {
   vi.stubGlobal("fetch",vi.fn((input:RequestInfo|URL) => {
     const path = new URL(String(input), "https://localhost").pathname;
     const data = path.endsWith("/overview") ? {throughput:1,online_stations:1,fpy:{completed:0},station_submissions:[]}
+      : path.endsWith("/evidence") ? {projects:[{row_key:"SYS-010",name:"行走与跑步",display:"未测试"}],
+            rows:[{row_key:"SYS-010/walking",operator:"检测员甲",station:"A",actual_result:"已测距离 800 米"}],missing:["截图待补传"],files:[]}
       : path.endsWith("/ledger-progress") ? progress
       : path.endsWith("/ledger/"+sn) ? ledger
       : path.endsWith("/unit") ? {sn, model:"28轴", counts:{}, projects:[], archives:[], evidence:[]}
@@ -60,4 +62,15 @@ it("shows report wording next to the original verdict on the unit page", async (
   expect(within(row).getByText("不通过")).toBeTruthy();
   expect(screen.getByText("通过（不适用）")).toBeTruthy();
   expect(screen.getByRole("link",{name:"报告 PDF ↗"})).toBeTruthy();
+});
+
+it("opens real observations for an unsubmitted round without a unit or archive",async()=>{
+  const navigate=vi.fn();
+  render(<QueryClientProvider client={cache}><OutgoingTests view="outgoing" id={null} navigate={navigate}/></QueryClientProvider>);
+  const open=(await screen.findByText("RP1SN02")).closest("tr")!;
+  fireEvent.click(within(open).getByRole("button",{name:"实测详情"}));
+  await screen.findByText("截图待补传");
+  fireEvent.click(screen.getByText(/行走与跑步/));
+  expect(screen.getByText("已测距离 800 米")).toBeTruthy();
+  expect(navigate).not.toHaveBeenCalled();
 });

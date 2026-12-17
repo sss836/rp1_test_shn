@@ -226,3 +226,19 @@ def ledger_resend(report_id: UUID, body: LedgerResend, request: Request,
         idempotency_key=idempotency_key,
         body=body.model_dump(),
     ))
+
+
+@router.get("/outgoing/ledger/{sn}/cycles/{n}/evidence")
+def ledger_evidence(sn: str, n: int):
+    if not 1 <= n <= 9999:
+        raise ApiError(422, "ledger_cycle", "无效的台账轮次。")
+    return DataEnvelope(data=reader.read(f"/api/v1/factory/robot-ledgers/{ledger_sn(sn)}/cycles/{n}/backup/view"))
+
+
+@router.get("/outgoing/ledger/{sn}/cycles/{n}/evidence/{sha}/{index}")
+def ledger_preview(sn: str, n: int, sha: str, index: int):
+    if not re.fullmatch("[0-9a-f]{64}", sha) or not 1 <= n <= 9999 or not 0 <= index < 16384:
+        raise ApiError(422, "ledger_evidence", "无效的证据编号。")
+    return DataEnvelope(data=reader.read(
+        f"/api/v1/factory/robot-ledgers/{ledger_sn(sn)}/cycles/{n}/backup/view/{sha}/{index}"
+    ))

@@ -32,6 +32,14 @@ def test_factory_report_and_evidence_contract(monkeypatch):
     with TestClient(app) as client:
         assert client.get(root + "/overview").json()["data"] == {"items": []}
         assert calls[-1][0] == "/api/v1/dashboard"
+        history = root + "/ledger/16F-29/cycles/2/evidence"
+        assert client.get(history).json()["data"] == {"items": []}
+        expected = "/api/v1/factory/robot-ledgers/16F-29/cycles/2/backup/view"
+        assert calls[-1][0] == expected
+        suffix = "/" + "0" * 64 + "/3"
+        assert client.get(history + suffix).status_code == 200
+        assert calls[-1][0] == expected + suffix
+        assert client.post(history).status_code == 405
         assert client.get(root + "/units", params={"work_order": "W01", "q": "001"}).status_code == 200
         assert calls[-1][1]["q"] == "001" and calls[-1][1]["work_order"] == "W01"
         assert client.get(root + "/archives", params={"source_id": "PC01", "status": "APPROVED"}).status_code == 200
